@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from typing import Optional
@@ -17,7 +18,8 @@ from typing import Optional
 from . import youtube
 from .identify import find_ffmpeg
 from .soulseek import LOSSLESS, PARTIAL, STATUS_CB, Downloader, safe_name, track_prefix
-from .tracklist import Track
+from .throttle import Slots, Throttle
+from .tracklist import UNKNOWN, Track
 
 log = logging.getLogger("mixgrab")
 YT_TAG = youtube.SITES["youtube"].tag
@@ -121,12 +123,16 @@ def renumber(out_dir: str, early: Track, final: Track, r: "Fetched") -> "Fetched
 
 
 class Engine:
-    def __init__(self, cfg: dict, dl: Optional[Downloader] = None):
+    def __init__(self, cfg: dict, dl: Optional[Downloader] = None, throttle: Optional[Throttle] = None):
         self.cfg = with_defaults(cfg)
         self.dl = dl
+        self.throttle = throttle
         self.ffmpeg = find_ffmpeg()
         self.on_status = lambda idx, state, **info: None
-        self.site_sem = {k: asyncio.Semaphore(2) for k in youtube.SITES}
+        # throttled: one YouTube/SoundCloud download at a time instead of two
+        self.site_sem = {k: Slots(lambda: 1 if throttle and throttle.on else 2) for k in youtube.SITES}
+        if throttle:
+            throttle.listen(lambda: [s.poke() for s in self.site_sem.values()])
         self.convert_sem = asyncio.Semaphore(max(1, (os.cpu_count() or 2) // 2))
 
     def _status(self, idx, state, **info):
@@ -148,6 +154,10 @@ class Engine:
             if not mp3:
                 mp3 = await self._maybe_mp3(t, path)
             return Fetched(path, mp3, "cache", "already downloaded")
+
+        if re.sub(r"\s*[\[(][^\])]*[\])]", "", t.title).strip().lower() in UNKNOWN:
+            # "Artist - ID": the tracklist doesn't know the song, so any search result would be a guess
+            return Fetched(None, None, "", "unidentified song (ID): nothing to search for")
 
         path, msg, source = None, "Soulseek offline", "soulseek"
         if self.soulseek_ok:
@@ -191,6 +201,8 @@ class Engine:
             busy = lambda done, total: self._status(t.index, "downloading", done=done, total=total,
                                                     user=site.name, attempt=site.short)
             busy(0, 0)
+            if self.throttle:
+                busy = self.throttle.meter(busy)       # sleeps in yt-dlp's thread to hold the speed cap
             dest = os.path.join(out_dir, track_prefix(t) + site.tag)
             path, err = None, None
             for attempt in range(3):                   # whole-download retries on top of yt-dlp's own

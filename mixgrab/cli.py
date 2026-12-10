@@ -55,6 +55,11 @@ auto = true                 # identify from audio when the tracklist is missing 
 step = 90                   # seconds between sampled clips (then in-between ones where songs change)
 min_hits = 2                # a song must match in this many clips to count
 max_avg_track_len = 600     # tracklist with fewer tracks than duration/this = incomplete
+# [throttle]                # go easy on the home network (on unless you say otherwise; T switches it while downloading)
+# enabled = true
+# speed = 2.0               # MB/s cap, for Soulseek and for YouTube/SoundCloud each
+# upload = 0.25             # MB/s cap for what other Soulseek users download from your share
+# parallel = 2              # tracks downloading at once while throttled
 # [convert]
 # mp3 = true                # MP3 copy next to every FLAC/WAV/AIFF download (original is kept)
 # bitrate = 320
@@ -193,9 +198,42 @@ def parse_only(spec: str) -> set[int]:
 
 
 async def run(args) -> int:
+    from .keys import Keys
+    with Keys(lambda ch: None) as keys:        # _run sets what a key does, once the throttle exists
+        return await _run(args, keys)
+
+
+def make_throttle(cfg: dict, args):
+    from .throttle import Throttle
+    from .ui import console, esc
+    enabled = False if args.no_throttle else True if args.throttle else None
+    try:
+        th = Throttle(cfg, enabled)
+    except (TypeError, ValueError) as e:
+        console.print(f"[red]config.toml [throttle] has a bad value ({esc(str(e))}).[/]")
+        return None
+    return th
+
+
+def throttle_warning(th, keys_ok: bool) -> None:
+    from .ui import console, esc
+    if not th.on:
+        return
+    how = "press [bold]T[/] while it downloads, or " if keys_ok else ""
+    console.print(f"[yellow]Throttled[/] so the rest of your home network stays usable: {esc(th.describe())}.\n"
+                  f"[dim]For full speed {how}run with [bold]--no-throttle[/] "
+                  f"(always: [bold]\\[throttle] enabled = false[/] in {esc(str(CONFIG_PATH))}).[/]")
+
+
+async def _run(args, keys) -> int:
     from .engine import Engine, identify_into, identify_reason, with_defaults
-    from .ui import IdentifyProgress, DownloadProgress, console, esc, fmt_ts, header, summary, tracklist_table
+    from .ui import IdentifyProgress, DownloadProgress, ThrottleNote, console, esc, fmt_ts, header, summary, tracklist_table
     cfg = with_defaults(load_config())
+    th = make_throttle(cfg, args)
+    if th is None:
+        return 1
+    keys.on_key = lambda ch: th.toggle() if ch.lower() == "t" else None
+    note = ThrottleNote(th, keys.ok)
     if args.out:
         cfg["download_dir"] = args.out
     if args.no_youtube:
@@ -225,6 +263,8 @@ async def run(args) -> int:
         console.print(BOT_HELP)
         return 3
     header(args.title or tl.source_title, args.url)
+    if not args.dry_run:
+        throttle_warning(th, keys.ok)
 
     title = args.title or tl.source_title
     out_dir = mix_folder(cfg, title, create=not args.dry_run)      # a dry run leaves the library alone
@@ -260,7 +300,7 @@ async def run(args) -> int:
     if why and not early:
         console.print(f"[yellow]Identifying songs from the audio[/] [dim]({esc(why)})[/]")
         with IdentifyProgress() as ip:
-            maybe, id_complete = await identify_into(tl, args.url, work, ic, ip.on_audio, ip.on_clips)
+            maybe, id_complete = await identify_into(tl, args.url, work, ic, th.meter(ip.on_audio), ip.on_clips)
         identify_notes()
 
     tracks = tl.tracks
@@ -288,8 +328,8 @@ async def run(args) -> int:
     from .soulseek import Downloader
     from .tracklist import Track
     from .ui import Board
-    eng = Engine(cfg, None)                    # fails early (no ffmpeg...) before anything connects
-    dl = Downloader(cfg, os.path.expandvars(os.path.expanduser(cfg["download_dir"])))
+    eng = Engine(cfg, None, th)                # fails early (no ffmpeg...) before anything connects
+    dl = Downloader(cfg, os.path.expandvars(os.path.expanduser(cfg["download_dir"])), th)
     with console.status(f"Connecting to Soulseek as {cfg['soulseek']['username']}…"):
         try:
             await dl.__aenter__()              # cleans up after itself when it fails
@@ -326,7 +366,7 @@ async def run(args) -> int:
                           "each song downloads as soon as it is recognised[/]")
             # rows are keyed by the order songs turn up; files get their final number at the end
             rows: dict[str, tuple[Track, asyncio.Task]] = {}
-            with Board() as board:
+            with Board(note) as board:
                 hook(board.dl)
 
                 def start(t, final: bool = False) -> Track:
@@ -341,7 +381,7 @@ async def run(args) -> int:
                 for t in tl.tracks:            # the songs the tracklist already names go first
                     start(t)
                 try:
-                    maybe, id_complete = await identify_into(tl, args.url, work, ic, board.id.on_audio,
+                    maybe, id_complete = await identify_into(tl, args.url, work, ic, th.meter(board.id.on_audio),
                                                              board.id.on_clips, on_track=start)
                 except BaseException:
                     for _, task in rows.values():
@@ -367,7 +407,7 @@ async def run(args) -> int:
                 return 1
             write_tracklist()
         else:
-            with DownloadProgress(tracks) as ui:
+            with DownloadProgress(tracks, footer=note) as ui:
                 hook(ui)
                 got = await asyncio.gather(*(one(ui, t) for t in tracks))
             results = {t.index: r for t, r in zip(tracks, got)}
@@ -515,6 +555,10 @@ def main() -> None:
     p.add_argument("--no-youtube", action="store_true", help="don't fall back to YouTube for tracks Soulseek lacks")
     p.add_argument("--no-soundcloud", action="store_true", help="don't fall back to SoundCloud for tracks Soulseek lacks")
     p.add_argument("--no-mp3", action="store_true", help="don't make MP3 copies of lossless downloads")
+    p.add_argument("--no-throttle", action="store_true",
+                   help="download at full speed. By default mixgrab caps its speed and downloads fewer tracks at "
+                        "once so the home network stays usable; T switches this while downloading")
+    p.add_argument("--throttle", action="store_true", help="throttle even if config.toml turns it off")
     p.add_argument("--sync", nargs="+", metavar="PATH",
                    help="--sync DEST copies the library, --sync SOURCE DEST copies any folder; only new or changed "
                         "files, then exit. A bare drive letter as DEST (D or D:) means D:/<source folder name>")

@@ -72,7 +72,10 @@ mixgrab URL --no-youtube                                # no [YT] fallback
 mixgrab URL --no-soundcloud                             # no [SC] fallback (both flags: Soulseek only)
 mixgrab URL --no-mp3                                    # keep FLAC/WAV only, no MP3 copies
 mixgrab URL --out D:\Music                              # download somewhere else this time
+mixgrab URL --no-throttle                               # full speed (see below)
 ```
+
+**Throttling (on by default).** So a whole mix doesn't swamp the home network (video calls, TVs, consoles), mixgrab caps downloads at 2 MB/s each from Soulseek and from YouTube/SoundCloud, downloads 2 tracks at a time instead of 4, and limits what other Soulseek users fetch from your share to 0.25 MB/s. It says so when it starts. Press **T** while it downloads to switch between throttled and full speed. `--no-throttle` starts at full speed; `[throttle] enabled = false` in `config.toml` makes that the default (then `--throttle` turns it back on for one run).
 
 On the first run, mixgrab creates `~/.mixgrab/config.toml`. It contains your download folder (default `~/Music/mixgrab`) and a new, random Soulseek account just for mixgrab. That account is separate from SoulseekQt, so both can be online at the same time.
 
@@ -162,13 +165,21 @@ Recent Chrome versions on Windows encrypt their cookies, so `--cookies-from-brow
    - the peer's free slots and speed.
 
    mixgrab tries up to 6 peers. It drops a peer whose queue doesn't move or whose transfer stalls.
-2. **YouTube fallback**. mixgrab prefers "Artist - Topic" channels and "official audio" uploads, and rejects mixes, live versions and covers. The file is saved as MP3 with `[YT]` in its name.
+2. **YouTube fallback**. mixgrab prefers "Artist - Topic" channels and "official audio" uploads, and rejects mixes, live medleys and covers. Tracklists are noisy, so the search tries again with less: the full line, then the lead artist and the bare title, then the title alone. It also reads lines written the wrong way round ("Title - Artist"), allows a one-letter typo in long words, and ignores "Original Mix", key prefixes ("10A - ") and unknown remixes ("ID Remix"), taking the original song for those. When the named remix or rework isn't on YouTube, the original is taken. The file is saved as MP3 with `[YT]` in its name.
 3. **SoundCloud fallback**, for tracks YouTube doesn't have either. Only exact, full tracks: 30-second previews, clips, mashups and unrequested remixes or edits are skipped. Saved as MP3 with `[SC]` in its name.
 4. **MP3 copy**. Each lossless file gets a 320 kbps MP3 copy next to it, with the tags kept.
+
+Songs a tracklist lists only as "Artist - ID" are not searched for: any result would be a guess. They are listed in `missing.txt`.
 
 ## Config
 These sections in `~/.mixgrab/config.toml` are optional:
 ```toml
+[throttle]
+enabled = true              # false: full speed unless run with --throttle
+speed = 2.0                 # MB/s, for Soulseek and for YouTube/SoundCloud each
+upload = 0.25               # MB/s for what other Soulseek users download from you
+parallel = 2                # tracks at a time while throttled
+
 [convert]
 mp3 = true                  # MP3 copy of lossless files
 bitrate = 320
