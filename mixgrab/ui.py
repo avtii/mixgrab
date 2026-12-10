@@ -101,7 +101,9 @@ class _TrackOnly(ProgressColumn):
 
 
 class DownloadProgress:
-    def __init__(self, tracks, live: bool = True):
+    def __init__(self, tracks, live: bool = True, footer=None):
+        self.footer = footer        # a line drawn under the bars (the throttle note)
+        self._live = None
         self.p = Progress(
             TextColumn("{task.fields[num]}", style="dim"),
             TextColumn("{task.fields[name]}", style="bold", markup=False),
@@ -121,7 +123,12 @@ class DownloadProgress:
         self.width = min(max((len(t.label) for t in tracks), default=20), 34) if tracks else 34
 
     def __enter__(self):
-        if self.live:
+        if self.live and self.footer is not None:
+            from rich.console import Group
+            from rich.live import Live
+            self._live = Live(Group(self.p, self.footer), console=console, refresh_per_second=4)
+            self._live.start()
+        elif self.live:
             self.p.start()
         self.overall = self.p.add_task("", total=0, num="  ", name="All".ljust(self.width),
                                        state="", note="")
@@ -130,7 +137,11 @@ class DownloadProgress:
         return self
 
     def __exit__(self, *exc):
-        if self.live:
+        if self._live:
+            self._live.stop()
+            if not console.is_terminal:     # rich ends the last line itself only on a terminal
+                console.line()
+        elif self.live:
             self.p.stop()
 
     def add(self, t, num: str | None = None):
@@ -188,15 +199,31 @@ class DownloadProgress:
             self.p.advance(self.overall)
 
 
+class ThrottleNote:
+    """A line under the downloads saying whether the throttle is on, and how to switch it."""
+
+    def __init__(self, throttle, keys: bool):
+        self.t = throttle
+        self.keys = keys            # False: no keyboard (output piped), so only the command option helps
+
+    def __rich__(self):
+        if self.t.on:
+            how = "press [bold]T[/] for full speed" if self.keys else "run with [bold]--no-throttle[/] for full speed"
+            return Text.from_markup(f"[yellow]Throttled[/] [dim]({esc(self.t.describe())}) · {how}[/]")
+        how = " · press [bold]T[/] to throttle again" if self.keys else ""
+        return Text.from_markup(f"[dim]Full speed{how}[/]")
+
+
 class Board:
     """One live display: the track downloads on top, the identification line under them."""
 
-    def __init__(self):
+    def __init__(self, footer=None):
         from rich.console import Group
         from rich.live import Live
         self.dl = DownloadProgress([], live=False)
         self.id = IdentifyProgress(live=False)
-        self.live = Live(Group(self.dl.p, self.id.p), console=console, refresh_per_second=4)
+        parts = [self.dl.p, self.id.p] + ([footer] if footer is not None else [])
+        self.live = Live(Group(*parts), console=console, refresh_per_second=4)
 
     def __enter__(self):
         self.dl.__enter__()

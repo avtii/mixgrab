@@ -47,19 +47,66 @@ SITES = {s.key: s for s in (Site("youtube", "YouTube", "YT", "ytsearch"),
 TAGS = tuple(s.tag for s in SITES.values())
 
 
-def _score(e: dict, t: Track, site: Site = SITES["youtube"]) -> Optional[float]:
+# "(ID Remix)", "(ID)", "(??? Edit)": a version nobody knows, so the plain song is the best bet
+ID_VERSION_RE = re.compile(r"\s*[\[(]\s*(?:id|unknown|\?+)(?:\s+(?:remix|edit|rework|bootleg|flip|vip|mix))?\s*[\])]",
+                           re.I)
+PLAIN_MIX_RE = re.compile(r"\s*[\[(]\s*original(?:\s+mix)?\s*[\])]", re.I)
+KEY_RE = re.compile(r"^\s*\d{1,2}[ab]\s*[-–—]\s*", re.I)     # a DJ's Camelot key in front: "10A - "
+FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring|vs\.?|x|with)\s+|\s*[&,/]\s*|\s+and\s+", re.I)
+
+
+def clean(t: Track) -> Track:
+    """The track as worth searching for: no unknown-version or 'Original Mix' tags, no key prefix."""
+    artist, title = t.artist, t.title
+    if re.fullmatch(r"\d{1,2}[ab]", artist.strip(), re.I):     # "10A - Song - Artist" parsed as artist "10A"
+        parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
+        if len(parts) == 2:
+            artist, title = parts
+    # both halves: a "Title (Original Mix) - Artist" line has the tag on the left
+    title = PLAIN_MIX_RE.sub("", ID_VERSION_RE.sub("", KEY_RE.sub("", title))).strip() or title
+    artist = PLAIN_MIX_RE.sub("", ID_VERSION_RE.sub("", KEY_RE.sub("", artist))).strip() or artist
+    return Track(t.index, artist, title, t.start)
+
+
+def main_artist(artist: str) -> str:
+    return FEAT_RE.split(artist, maxsplit=1)[0].strip() or artist
+
+
+def _has(w: str, have: set[str]) -> bool:
+    """w is among the words, allowing a cut-off or one-letter-off spelling of a long word ('alchemis')."""
+    if w in have:
+        return True
+    return len(w) >= 5 and any(len(h) >= 5 and (h.startswith(w) or w.startswith(h) or _one_off(w, h)) for h in have)
+
+
+def _one_off(a: str, b: str) -> bool:
+    """Same length, one letter different: 'lyakuh' / 'iyakuh'."""
+    return len(a) == len(b) and sum(x != y for x, y in zip(a, b)) == 1
+
+
+def _score(e: dict, t: Track, site: Site = SITES["youtube"], loose: bool = False,
+           whole_artist: bool = False) -> Optional[float]:
+    """How well search result e fits track t (None: not it). loose accepts the plain song when the
+    tracklist names a remix or rework the site doesn't have; whole_artist wants every word of the
+    lead artist (for the 'Title - Artist' reading, where the 'artist' is really a song title)."""
     title = e.get("title") or ""
+    if re.search(r"→|->|\s>\s", title):
+        return None                                    # "Song A → Song B → Song C": a live medley
     channel = re.sub(r"\s*-\s*Topic$", "", e.get("channel") or e.get("uploader") or "")
     have = set(norm(f"{title} {channel}").split())
     title_words = set(norm(title).split())
     want_title = tokens(t.title) or norm(t.title).split()
     want_artist = tokens(t.artist) or norm(t.artist).split()
-    core = tokens(strip_parens(t.title)) or want_title
-    if not want_title or not all(w in have for w in core):
+    lead = tokens(main_artist(t.artist)) or want_artist
+    core = [w for w in tokens(strip_parens(t.title)) if len(w) > 1] or want_title
+    if not want_title or not all(_has(w, have) for w in core):
         return None
-    tf = sum(w in have for w in want_title) / len(want_title)
-    af = sum(w in have for w in want_artist) / len(want_artist) if want_artist else 1
-    if tf < 0.75 or af < 0.5:
+    pool = core if loose else want_title
+    tf = sum(_has(w, have) for w in pool) / len(pool)
+    # featured artists are often left out of a video title: the lead artist alone is enough
+    af = max(sum(_has(w, have) for w in want_artist) / len(want_artist),
+             sum(_has(w, have) for w in lead) / len(lead)) if want_artist else 1
+    if tf < 0.75 or af < 0.5 or (whole_artist and not all(_has(w, have) for w in lead)):
         return None
     s = 10 * tf + 5 * af
     wanted = set(norm(t.title).split())
@@ -90,20 +137,47 @@ def _score(e: dict, t: Track, site: Site = SITES["youtube"]) -> Optional[float]:
     return s
 
 
+def search_queries(t: Track) -> list[str]:
+    """What to type into the site's search box, best first. Tracklists are noisy (featured-artist
+    lists, remix credits, 'Title - Artist' the wrong way round), so later queries say less."""
+    c = clean(t)
+    lead, core = main_artist(c.artist), strip_parens(c.title)
+    out: list[str] = []
+    for q in (f"{c.artist} - {c.title}", f"{lead} {core}", core):
+        q = q.strip()
+        if q and q.lower() not in (x.lower() for x in out) and (q != core or len(tokens(core)) >= 2):
+            out.append(q)
+    return out
+
+
 def find(t: Track, results: int = 8, site: str = "youtube") -> Optional[dict]:
     st = SITES[site]
-    q = f"{st.search}{results}:{t.artist} - {t.title}"
+    c = clean(t)
+    forms = (c, Track(c.index, c.title, c.artist, c.start))   # the tracklist may say "Title - Artist"
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": True,
             "logger": _YdlLog(), "socket_timeout": 30}
     opts.update(ydl_extra())
+    seen: dict[str, dict] = {}
     with yt_dlp.YoutubeDL(opts) as y:
-        info = y.extract_info(q, download=False)
+        for q in search_queries(t):
+            info = y.extract_info(f"{st.search}{results}:{q}", download=False)
+            for e in (info or {}).get("entries") or []:
+                if isinstance(e, dict) and (e.get("url") or e.get("id")):     # skip dead or malformed results
+                    seen.setdefault(e.get("id") or e.get("url"), e)
+            best = _best(list(seen.values()), forms, st, False, q)
+            if best:
+                return best
+    # nothing exact: the plain song, when the tracklist asks for a remix or rework the site doesn't have
+    return _best(list(seen.values()), forms, st, True, "(plain song)")
+
+
+def _best(entries: list[dict], forms: tuple[Track, ...], st: Site, loose: bool, q: str) -> Optional[dict]:
     best, best_s = None, None
-    for e in (info or {}).get("entries") or []:
-        if not isinstance(e, dict) or not (e.get("url") or e.get("id")):
-            continue                                   # dead or malformed result
-        s = _score(e, t, st)
-        log.debug("[%02d] %s %r (%s, %ss) -> %s", t.index, st.short, e.get("title"),
+    for e in entries:
+        straight = _score(e, forms[0], st, loose)
+        flipped = _score(e, forms[1], st, loose, whole_artist=True)
+        s = straight if flipped is None else (flipped - 1 if straight is None else max(straight, flipped - 1))
+        log.debug("[%02d] %s %s | %r (%s, %ss) -> %s", forms[0].index, st.short, q, e.get("title"),
                   e.get("channel") or e.get("uploader"), e.get("duration"), s)
         if s is not None and (best_s is None or s > best_s):
             best, best_s = e, s

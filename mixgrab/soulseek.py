@@ -13,12 +13,13 @@ from typing import Optional
 
 from aioslsk.client import SoulSeekClient
 from aioslsk.protocol.primitives import AttributeKey
-from aioslsk.settings import (CredentialsSettings, ListeningSettings, NetworkSettings,
+from aioslsk.settings import (CredentialsSettings, ListeningSettings, NetworkLimitSettings, NetworkSettings,
                               SearchReceiveSettings, SearchSettings, SharedDirectorySettingEntry,
                               Settings, SharesSettings)
 from aioslsk.transfer.model import Transfer, TransferDirection
 from aioslsk.transfer.state import TransferState
 
+from .throttle import Slots, Throttle
 from .tracklist import Track
 
 AUDIO_EXT = {"flac": 4.0, "wav": 3.0, "aiff": 3.0, "aif": 3.0, "alac": 3.5,
@@ -183,13 +184,16 @@ PARTIAL = (".part", ".tmp", ".ytdl")      # files still being written
 
 
 class Downloader:
-    def __init__(self, cfg: dict, share_dir: str):
+    def __init__(self, cfg: dict, share_dir: str, throttle: Optional[Throttle] = None):
         sl = cfg["soulseek"]
         self.cfg = cfg
+        self.throttle = throttle
+        down, up = throttle.slsk_kbps() if throttle else (0, 0)
         self.settings = Settings(
             credentials=CredentialsSettings(username=sl["username"], password=sl["password"]),
             network=NetworkSettings(listening=ListeningSettings(port=sl["listen_port"],
-                                                                obfuscated_port=sl["listen_port"] + 1)),
+                                                                obfuscated_port=sl["listen_port"] + 1),
+                                    limits=NetworkLimitSettings(download_speed_kbps=down, upload_speed_kbps=up)),
             searches=SearchSettings(receive=SearchReceiveSettings(max_results=0)),
             shares=SharesSettings(
                 download=share_dir,
@@ -198,9 +202,22 @@ class Downloader:
         )
         self.client = SoulSeekClient(self.settings)
         self.search_sem = asyncio.Semaphore(cfg["match"]["parallel_searches"])
-        self.dl_sem = asyncio.Semaphore(cfg["match"]["parallel_downloads"])
+        full = cfg["match"]["parallel_downloads"]
+        self.dl_sem = Slots(lambda: min(throttle.parallel, full) if throttle and throttle.on else full)
+        if throttle:
+            throttle.listen(self._rethrottle)
         # UI hook: on_status(track_index, state, **info)
         self.on_status = lambda idx, state, **info: None
+
+    def _rethrottle(self):
+        down, up = self.throttle.slsk_kbps()
+        self.settings.network.limits.download_speed_kbps = down
+        self.settings.network.limits.upload_speed_kbps = up
+        try:
+            self.client.network.load_speed_limits()     # running transfers pick up the new limits
+        except Exception:
+            log.debug("could not apply the new speed limits", exc_info=True)
+        self.dl_sem.poke()
 
     def _status(self, idx, state, **info):
         cb = STATUS_CB.get() or self.on_status
