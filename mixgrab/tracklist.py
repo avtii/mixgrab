@@ -139,12 +139,54 @@ def parse_line(line: str) -> Optional[tuple[str, str, Optional[int]]]:
     return artist, title, start
 
 
+# "Open Heart, released February 14, 2023, Some Records"
+RELEASED_RE = re.compile(r"\breleased\s+(?:on\s+)?(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d"
+                         r"|\d{1,4}\b)", re.I)
+_ROLE = (r"(?:(?:lead|backing|back|electric|acoustic|bass|live|modular|upright|double|sound|video|stage)\s+)*"
+         r"(?:synth(?:s|esi[sz]ers?)?|guitars?|bass|drums?|percussions?|vocals?|voice|keys|keyboards?|piano|organ|flutes?|"
+         r"sax(?:ophone)?|trumpet|violin|cello|harp|didgeridoo|handpan|sitar|tabla|clarinet|trombone|electronics|"
+         r"programming|effects|fx|mix(?:ing|ed)?|master(?:ing|ed)?|record(?:ing|ed)|sound|engineer(?:ing)?|"
+         r"produc(?:tion|er|ed)|artwork|visuals?|cameras?|edit(?:ing|or)|lights?|photos?|photography)(?:\s+by)?")
+CREDIT_RE = re.compile(rf"{_ROLE}(?:\s*(?:,|&|/|\+|\band\b)\s*{_ROLE})*", re.I)
+
+
+def _is_credit(t: Track) -> bool:
+    """'Tibor – synths' or 'Mastering - Someone': who did what, not a song."""
+    return t.start is None and any(CREDIT_RE.fullmatch(x.strip()) for x in (t.artist, t.title))
+
+
+def _drop_numbers(raws: list[str], tracks: list[Track], field_: str) -> None:
+    """Bare track numbers ('10 Jinn's Touch') look like part of a name, so parsing one line leaves them.
+    When the lines count up one by one, they are numbers: take them off."""
+    nums = [re.match(r"(\d{1,3})(?!\w)", LEAD_JUNK_RE.sub("", TS_RE.sub(" ", raw).strip())) for raw in raws]
+    if len(nums) < 3 or not all(nums):
+        return
+    seq = [int(m.group(1)) for m in nums]
+    if any(b - a != 1 for a, b in zip(seq, seq[1:])):
+        return
+    for n, t in zip(seq, tracks):
+        m = re.match(r"0*(\d+)\s+(?=\S)", getattr(t, field_))
+        if m and int(m.group(1)) == n:
+            setattr(t, field_, getattr(t, field_)[m.end():])
+
+
 def parse_block(text: str) -> list[Track]:
     tracks: list[Track] = []
+    raws: list[str] = []
     for raw in text.splitlines():
         p = parse_line(raw)
-        if p:
+        if p and not (p[2] is None and RELEASED_RE.search(raw)):
             tracks.append(Track(len(tracks) + 1, *p))
+            raws.append(raw)
+    credits = [_is_credit(t) for t in tracks]
+    if sum(credits) >= 2:                  # one could be a song called "Drums"; several are a line-up
+        keep = [i for i, c in enumerate(credits) if not c]
+        if sum(tracks[i].start is None for i in keep) <= sum(credits):   # the rest of the line-up
+            keep = [i for i in keep if tracks[i].start is not None]
+        tracks, raws = [tracks[i] for i in keep], [raws[i] for i in keep]
+        for i, t in enumerate(tracks, 1):
+            t.index = i
+    _drop_numbers(raws, tracks, "artist")
     return tracks
 
 
@@ -517,13 +559,15 @@ def _from_youtube(url: str, info: dict, log) -> Tracklist:
 
     # 2. Chapters
     chapters = info.get("chapters") or []
-    tracks = []
+    tracks, raws = [], []
     for ch in chapters:
         p = parse_line(ch.get("title") or "")
         if p:
+            raws.append(ch["title"])
             st, en = int(ch.get("start_time") or 0), ch.get("end_time")
             tracks.append(Track(len(tracks) + 1, p[0], p[1], st, int(en - st) if en else None))
     if _good(tracks):
+        _drop_numbers(raws, tracks, "artist")
         return Tracklist(title, "chapters", tracks, total,
                          sum(count_unknown(c.get("title") or "") for c in chapters))
 
@@ -537,22 +581,26 @@ def _from_youtube(url: str, info: dict, log) -> Tracklist:
     #     the artist comes from the video title ("Artist - Album [Full Album]") or the channel.
     artist = album_artist(info)
     if artist:
-        tracks = []
+        tracks, raws = [], []
         for ch in chapters:
             name = title_only(ch.get("title") or "")
             if name:
+                raws.append(ch["title"])
                 st, en = int(ch.get("start_time") or 0), ch.get("end_time")
                 tracks.append(Track(len(tracks) + 1, artist, name, st, int(en - st) if en else None))
         if _good(tracks):
+            _drop_numbers(raws, tracks, "title")
             return Tracklist(title, f"chapters (album by {artist})", tracks, total)
-        tracks = []
+        tracks, raws = [], []
         for line in (info.get("description") or "").splitlines():
             if TS_RE.search(line) and "http" not in line.lower():
                 name = title_only(line)
                 if name:
+                    raws.append(line)
                     m = TS_RE.search(line)
                     tracks.append(Track(len(tracks) + 1, artist, name, _ts_to_sec(*m.groups())))
         if _good(tracks) and all(t.start is not None for t in tracks):
+            _drop_numbers(raws, tracks, "title")
             _fill_lengths(tracks, total)
             return Tracklist(title, f"description (album by {artist})", tracks, total)
 
