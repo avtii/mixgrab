@@ -285,6 +285,15 @@ Deploy settings:
 - Required variables: `DEPLOY_HOST` and `DEPLOY_USER`.
 - Optional: `DEPLOY_PORT`, `DEPLOY_PASSPHRASE`, `AUDD_TOKEN`, `ACR_*` and `MIXGRAB_DOMAIN`.
 
+### A server of its own
+`deploy/kargi/` runs mixgrab with its own Caddy on a fresh Debian or Ubuntu server with at least 4 GB of RAM. It was written for a [Kargi](https://kargi.cloud) S2, where the host provides HTTPS and forwards plain HTTP to port 80. As root:
+```bash
+curl -fsSL https://raw.githubusercontent.com/avtii/mixgrab/main/deploy/kargi/install.sh | bash
+```
+It installs Docker, builds mixgrab from `main` and makes a login, which you can read with `cat /opt/mixgrab/.env`. To choose your own password, edit that file, then run `cd /opt/mixgrab/src/deploy/kargi && docker compose up -d`. The server checks `main` every 10 minutes and updates itself.
+
+Port 80 is plain HTTP, so put HTTPS in front of it: the login cookie only works over HTTPS.
+
 ### Building the executables
 `.github/workflows/release.yml` builds the single-file executables with PyInstaller (`packaging/mixgrab.spec`) on Windows and macOS (Apple Silicon and Intel). Pushing a `v*` tag publishes them as a GitHub Release.
 
