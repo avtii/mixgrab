@@ -20,11 +20,11 @@ from typing import Optional
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import tracklist as tlmod
 from . import settings as S
-from .jobs import ACTIVE_JOB, Manager
+from .jobs import ACTIVE_JOB, Manager, unfinished_parts
 
 log = logging.getLogger("mixgrab.web")
 STATIC = Path(__file__).parent / "static"
@@ -311,6 +311,7 @@ URL_RE = re.compile(r"^https?://((www\.|m\.|music\.)?(youtube\.com|youtu\.be)|(w
 class NewJob(BaseModel):
     url: str
     identify: str = "auto"
+    max_entries: Optional[int] = Field(None, ge=1, le=1000)      # playlists: read only the first N entries
 
 
 def public_job(job: dict) -> dict:
@@ -324,6 +325,9 @@ def public_job(job: dict) -> dict:
             t["mp3_url"] = link("f", t["mp3"])
         tracks.append(t)
     j["tracks"] = tracks
+    j["parts"] = [{k: p[k] for k in ("index", "title", "url", "status", "note", "found_in")}
+                  for p in job.get("parts") or [] if p["status"] != "song"]
+    j["unfinished"] = bool(unfinished_parts(job))
     if any(t.get("file") for t in job["tracks"]):
         j["zip_url"] = link("zip", job["id"])
     return j
@@ -343,7 +347,7 @@ async def create_job(body: NewJob):
         raise HTTPException(400, "Paste a YouTube, SoundCloud or Mixcloud link.")
     if body.identify not in ("auto", "always", "never"):
         raise HTTPException(400, "bad identify mode")
-    return public_job(mgr.create(url, body.identify))
+    return public_job(mgr.create(url, body.identify, body.max_entries))
 
 
 @app.get("/api/jobs", dependencies=[Depends(require_owner)])
@@ -374,6 +378,7 @@ async def resume_job(job_id: str):
 class TrackEdit(BaseModel):
     artist: Optional[str] = None
     title: Optional[str] = None
+    part: Optional[int] = None       # adding a track: the album or set of a playlist it goes to
 
 
 @app.post("/api/jobs/{job_id}/tracks/{index}/retry", dependencies=[Depends(require_owner)])
@@ -392,9 +397,9 @@ async def add_track(job_id: str, body: TrackEdit):
     if not (body.artist and body.title):
         raise HTTPException(400, "artist and title are required")
     job = get_job(job_id)
-    if job["status"] in ("queued", "reading", "identifying"):     # the tracklist is about to be replaced
+    if job["status"] in ("queued", "reading", "identifying") and not job.get("parts"):     # the tracklist is about to be replaced
         raise HTTPException(409, "Wait until the tracklist is ready.")
-    await mgr.add_track(job, body.artist, body.title)
+    await mgr.add_track(job, body.artist, body.title, body.part)
     return {"ok": True}
 
 

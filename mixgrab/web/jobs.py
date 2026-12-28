@@ -1,4 +1,8 @@
-"""Jobs: URL -> tracklist (+ audio ID) -> Soulseek downloads. State lives in memory and SQLite."""
+"""Jobs: URL -> tracklist (+ audio ID) -> Soulseek downloads. State lives in memory and SQLite.
+
+A playlist job also has "parts", its albums and sets. Every track of the job is in job["tracks"]: "index"
+names it within the job, "part" says which part it belongs to (None: a song of the playlist itself) and
+"no" is its number there, which its file name carries."""
 from __future__ import annotations
 
 import asyncio
@@ -16,14 +20,22 @@ import zipfile
 from typing import Optional
 
 from .. import tracklist as tlmod
-from ..engine import Engine, identify_into, identify_reason
+from ..engine import (Engine, Fetched, identify_into, identify_reason, part_folders, renumber, shazam_spent)
+from ..identify import SHAZAM_GAP, Pacer, song_key
 from ..soulseek import STATUS_CB, Downloader, safe_name
-from ..tracklist import Track
+from ..tracklist import Part, Track, Tracklist
 from . import settings as S
 
 log = logging.getLogger("mixgrab.web")
 
 ACTIVE_JOB = {"queued", "reading", "identifying", "downloading"}
+# a part goes new -> waiting (for audio ID) -> identifying -> ready, or new -> ready / song / empty.
+# These are the ones a Resume picks up again:
+OPEN_PART = {"new", "waiting", "identifying", "limited", "error"}
+
+
+def unfinished_parts(job: dict) -> list[dict]:
+    return [p for p in job.get("parts") or [] if p["status"] in OPEN_PART]
 
 
 class Store:
@@ -68,6 +80,10 @@ class Store:
         self.db.execute("update files set last_access=? where id=?", (now, fid))
         self.db.commit()
 
+    def move_file(self, fid, path):
+        self.db.execute("update files set path=? where id=?", (path, fid))
+        self.db.commit()
+
     def oldest_files(self):
         return self.db.execute("select id,job_id,track,path,size,last_access from files"
                                " order by last_access").fetchall()
@@ -105,10 +121,13 @@ class Manager:
                 for t in j["tracks"]:
                     if t["state"] not in ("done", "missing", "expired"):
                         t["state"], t["note"] = "pending", ""
+                for p in j.get("parts") or []:
+                    if p["status"] == "identifying":
+                        p["status"] = "waiting"
             self.jobs[j["id"]] = j
         for d in S.WORK.iterdir():                  # identify scratch of jobs that can't resume any more
             j = self.jobs.get(d.name)
-            if not j or j["tracks"] or j["status"] != "interrupted":
+            if not j or not (unfinished_parts(j) or (j["status"] == "interrupted" and not j["tracks"])):
                 shutil.rmtree(d, ignore_errors=True)
         self.dl: Optional[Downloader] = None
         # the same engine the command-line tool runs on; one Soulseek login shared by all jobs
@@ -122,6 +141,7 @@ class Manager:
         self._inflight: set[tuple[str, int]] = set()      # (job id, track index) being fetched right now
         self._zip_locks: dict[str, threading.Lock] = {}
         self._zip_guard = threading.Lock()
+        self._listening = asyncio.Lock()          # one mix at a time asks Shazam, whichever job it belongs to
         tlmod.use_pot_provider(S.POT_URL)
         self.apply_cookies()
 
@@ -231,11 +251,11 @@ class Manager:
             self._flush()
 
     # ---------- jobs ----------
-    def create(self, url: str, identify: str) -> dict:
+    def create(self, url: str, identify: str, max_entries: Optional[int] = None) -> dict:
         jid = uuid.uuid4().hex[:12]
         job = {"id": jid, "url": url, "identify": identify, "created": time.time(), "title": url,
                "found_in": "", "status": "queued", "note": "", "error": "", "tracks": [], "maybe": [],
-               "progress": {}}
+               "progress": {}, "max_entries": max_entries, "parts": []}
         self.jobs[jid] = job
         self.store.save_job(job)
         self._spawn(self._run(job))
@@ -256,15 +276,33 @@ class Manager:
 
     async def _run(self, job):
         try:
+            if job.get("parts"):                      # resumed: the playlist itself has been read
+                await self._run_playlist(job)
+                return
             job["status"] = "reading"
             self.mark(job)
-            tl = await asyncio.to_thread(tlmod.fetch_tracklist, job["url"], lambda *a: None)
+            tl = await asyncio.to_thread(tlmod.fetch_tracklist, job["url"], lambda *a: None,
+                                         max_entries=job.get("max_entries"))
             job["title"], job["found_in"] = tl.source_title, tl.found_in
+            if tl.parts:
+                folders = part_folders(tl.parts)
+                job["parts"] = [{"index": p.index, "title": p.title, "url": p.url, "duration": p.duration,
+                                 "song": [p.song.artist, p.song.title] if p.song else None,
+                                 "folder": folders[p.index], "status": "new", "note": "", "found_in": "",
+                                 "listed": None} for p in tl.parts]
+                job["tracks"] = [self._track_dict(t) for t in tl.tracks]
+                await self._run_playlist(job)
+                return
             why = identify_reason(tl, job["identify"], S.IDENTIFY)
             if why:
                 job["status"], job["note"] = "identifying", why
                 self.mark(job)
-                await self._identify(job, tl)
+                job["maybe"], complete = await self._identify(job, tl, job["url"], S.WORK / job["id"])
+                job["found_in"] = tl.found_in
+                # kept on failure, restart or an early stop, so a later run continues the scan instead of
+                # starting over; the startup sweep removes it once the job can't resume any more
+                if complete:
+                    shutil.rmtree(S.WORK / job["id"], ignore_errors=True)
             job["tracks"] = [self._track_dict(t) for t in tl.tracks]
             job["note"] = ""
             if not job["tracks"]:
@@ -280,14 +318,148 @@ class Manager:
         finally:
             self.mark(job)
 
+    async def _run_playlist(self, job):
+        """Fetch a playlist's songs, albums and sets. Songs and written tracklists download straight away;
+        sets without one are identified one after the other. Runs again on Resume, for whatever is left."""
+        fetching: list[asyncio.Task] = []
+
+        def fetch(tracks: list[dict]):
+            fetching.extend(self._spawn(self._fetch_track(job, t)) for t in tracks)
+
+        job["status"], job["error"] = "reading", ""
+        for p in unfinished_parts(job):
+            p.update(status="new" if p["listed"] is None else "waiting", note="")
+        self.mark(job)
+        await self._wait_slsk(job)
+        offline = job["note"]
+        fetch([t for t in job["tracks"] if t["state"] != "done"])
+        new = [p for p in job["parts"] if p["status"] == "new"]
+        for n, p in enumerate(new, 1):
+            job["note"] = f"opening the albums and sets, {n} of {len(new)}: {p['title']}"
+            self.mark(job)
+            fetch(await self._open_part(job, p))
+        pacer = Pacer(SHAZAM_GAP)
+        waiting = [p for p in job["parts"] if p["status"] == "waiting"]
+        for n, p in enumerate(waiting, 1):
+            job["status"], job["note"] = "identifying", f"{p['title']} ({n} of {len(waiting)} sets)"
+            fetch(await self._identify_part(job, p, pacer))
+        job["status"], job["note"] = "downloading", offline
+        self.mark(job)
+        await asyncio.gather(*fetching)
+        job["note"] = ""
+        if job["tracks"]:
+            job["status"] = "done"
+        else:
+            job["status"], job["error"] = "error", "No tracks found in the playlist or its albums and sets."
+        self.mark(job)
+        self._spawn(self._clean_cache())
+
+    async def _open_part(self, job, p: dict) -> list[dict]:
+        """Read a part's own tracklist. Returns the tracks that can be fetched now."""
+        song = Track(p["index"], *p["song"], None, p["duration"]) if p["song"] else None
+        try:
+            tl = await asyncio.to_thread(tlmod.open_part, Part(p["index"], p["title"], p["url"], p["duration"], song),
+                                         lambda *a: None)
+        except Exception as e:
+            log.warning("job %s: couldn't open %s: %s", job["id"], p["url"], e)
+            p.update(status="error", note=friendly_error(e))
+            return []
+        if tl is None:                                 # one long song after all
+            p["status"] = "song"
+            return self._place(job, None, [song])
+        p["duration"], p["found_in"] = tl.duration, tl.found_in
+        p["listed"] = [[t.artist, t.title, t.start, t.length] for t in tl.tracks]
+        p["unknown"] = tl.unknown
+        why = identify_reason(tl, job["identify"], S.IDENTIFY)
+        if why:
+            p.update(status="waiting", note=why)
+        elif not tl.tracks:
+            p.update(status="empty", note="no tracklist found")
+        # the songs an incomplete list does name wait too: identification settles the numbers
+        return [] if why else self._ready(job, p, tl.tracks)
+
+    async def _identify_part(self, job, p: dict, pacer: Pacer) -> list[dict]:
+        listed = [Track(i, *t) for i, t in enumerate(p["listed"], 1)]
+        tl = Tracklist(p["title"], p["found_in"], listed, p["duration"], p.get("unknown") or 0)
+        later = "Shazam kept rate-limiting. Press Resume later to identify the rest."
+        if shazam_spent(pacer, S.IDENTIFY):
+            p.update(status="limited", note=later)
+            return self._place(job, p, tl.tracks)
+        p["status"] = "identifying"
+        job["progress"] = {}
+        self.mark(job)
+        work = S.WORK / job["id"] / str(p["index"])
+        try:
+            maybe, complete = await self._identify(job, tl, p["url"], work, pacer)
+        except Exception as e:                         # one bad set mustn't end the whole playlist
+            log.warning("job %s: couldn't identify %s: %s", job["id"], p["url"], e)
+            p.update(status="error", note=friendly_error(e))
+            return self._place(job, p, listed)
+        job["maybe"] = [h for h in job["maybe"] if h.get("part") != p["index"]] \
+            + [{**h, "part": p["index"]} for h in maybe]
+        found_in, p["found_in"] = p["found_in"], tl.found_in
+        if not complete:                               # a resumed scan starts again from the written list
+            p.update(status="limited", note=later, found_in=found_in)
+            return self._place(job, p, tl.tracks)
+        shutil.rmtree(work, ignore_errors=True)
+        if not tl.tracks:
+            p.update(status="empty", note="nothing recognised in its audio")
+        return self._ready(job, p, tl.tracks)
+
+    def _ready(self, job, p: dict, tracks: list[Track]) -> list[dict]:
+        if tracks:
+            p.update(status="ready", note="")
+        return self._place(job, p, tracks)
+
+    def _place(self, job, p: Optional[dict], tracks: list[Track]) -> list[dict]:
+        """Add a part's tracks to the job (p None: a song of the playlist itself). Tracks it already has,
+        from a scan that stopped early, keep their files and take their new numbers. Returns the new ones."""
+        part = p["index"] if p else None
+        have = {t.get("key"): t for t in job["tracks"] if p and t.get("part") == part}
+        added = []
+        for tr in tracks:
+            key = song_key(tr)
+            t = have.get(key)
+            if t:
+                self._renumber(job, t, tr.index)
+                t.update(start=tr.start, length=tr.length)
+                continue
+            t = self._track_dict(tr)
+            t.update(index=max((x["index"] for x in job["tracks"]), default=0) + 1, no=tr.index, part=part, key=key)
+            job["tracks"].append(t)
+            added.append(t)
+        job["tracks"].sort(key=lambda t: (t.get("part") or 0, t.get("no", t["index"])))
+        self.mark(job)
+        return added
+
+    def _renumber(self, job, t: dict, no: int):
+        old = t.get("no", t["index"])
+        if old == no:
+            return
+        t["no"] = no
+        f, m = (self.store.file(t[k]) if t.get(k) else None for k in ("file", "mp3"))
+        if not f:
+            return
+        r = renumber(self.track_dir(job, t), Track(old, t["artist"], t["title"]), Track(no, t["artist"], t["title"]),
+                     Fetched(f["path"], m["path"] if m else None))
+        self.store.move_file(t["file"], r.path)
+        if m:
+            self.store.move_file(t["mp3"], r.mp3)
+        (S.ZIPS / f"{job['id']}.zip").unlink(missing_ok=True)     # renaming doesn't make the files newer
+
+    def track_dir(self, job, t: dict) -> str:
+        """Where a track's file goes: the job's folder, or its part's subfolder."""
+        p = next((p for p in job.get("parts") or [] if p["index"] == t.get("part")), None)
+        return os.path.join(self.job_dir(job), p["folder"]) if p else self.job_dir(job)
+
     @staticmethod
     def _track_dict(t: Track) -> dict:
-        return {"index": t.index, "artist": t.artist, "title": t.title, "start": t.start,
+        return {"index": t.index, "no": t.index, "part": None, "artist": t.artist, "title": t.title, "start": t.start,
                 "length": t.length, "state": "pending", "note": "", "done": 0, "total": 0,
                 "file": None, "ext": None, "size": None, "source": None, "origin": None, "mp3": None}
 
-    async def _identify(self, job, tl):
-        work = S.WORK / job["id"]
+    async def _identify(self, job, tl, url: str, work, pacer: Optional[Pacer] = None) -> tuple[list[dict], bool]:
+        """Identify a mix's songs from its audio into tl.tracks. Returns (songs heard only once, complete)."""
         prog = job["progress"]
 
         def on_audio(done, total):
@@ -298,15 +470,15 @@ class Manager:
             prog["clips"] = [done, total, matches, wait]
             self.mark(job)
 
-        maybe, complete = await identify_into(tl, job["url"], str(work), S.IDENTIFY, on_audio, on_clips)
-        job["found_in"] = tl.found_in
-        job["maybe"] = [{"at": h.at, "artist": h.artist, "title": h.title} for h in maybe]
-        # kept on failure, restart or an early stop, so a later run continues the scan instead of
-        # starting over; the startup sweep removes it once the job can't resume any more
-        if complete:
-            shutil.rmtree(work, ignore_errors=True)
-        else:
+        if self._listening.locked():
+            prog["busy"] = True                       # another search is listening: this one is next in line
+            self.mark(job)
+        async with self._listening:
+            prog.pop("busy", None)
+            maybe, complete = await identify_into(tl, url, str(work), S.IDENTIFY, on_audio, on_clips, pacer=pacer)
+        if not complete:
             log.warning("job %s: Shazam rate limit, identification stopped early", job["id"])
+        return [{"at": h.at, "artist": h.artist, "title": h.title} for h in maybe], complete
 
     async def _download_all(self, job, only: Optional[list[dict]] = None):
         job["status"] = "downloading"
@@ -346,13 +518,12 @@ class Manager:
             return
         self._inflight.add(key)
         STATUS_CB.set(status)
-        tr = Track(t["index"], t["artist"], t["title"], t["start"], t["length"])
+        tr = Track(t.get("no", t["index"]), t["artist"], t["title"], t["start"], t["length"])
         try:
             try:
-                r = await self.engine.fetch(tr, self.job_dir(job))
+                r = await self.engine.fetch(tr, self.track_dir(job, t))
             except Exception as e:
                 log.exception("track fetch failed")
-                from ..engine import Fetched
                 r = Fetched(None, None, "", f"error: {friendly_error(e)}")
         finally:
             self._inflight.discard(key)
@@ -404,16 +575,17 @@ class Manager:
         job["error"] = ""
         job["status"] = "queued" if not job["tracks"] else "downloading"
         self.mark(job)
-        if not job["tracks"]:
+        if not job["tracks"] or unfinished_parts(job):
             self._spawn(self._run(job))
         else:
             self._spawn(self._download_all(job))
 
-    async def add_track(self, job, artist: str, title: str):
-        idx = max((t["index"] for t in job["tracks"]), default=0) + 1
-        t = self._track_dict(Track(idx, artist.strip(), title.strip()))
-        job["tracks"].append(t)
-        self._start_tracks(job, [t])
+    async def add_track(self, job, artist: str, title: str, part: Optional[int] = None):
+        p = next((p for p in job.get("parts") or [] if p["index"] == part), None)
+        nos = [t.get("no", t["index"]) for t in job["tracks"] if t.get("part") == (part if p else None)]
+        if not p:                                     # a playlist's songs share their numbering with its parts
+            nos += [x["index"] for x in job.get("parts") or []]
+        self._start_tracks(job, self._place(job, p, [Track(max(nos, default=0) + 1, artist.strip(), title.strip())]))
 
     def delete(self, job):
         self.jobs.pop(job["id"], None)
@@ -435,6 +607,7 @@ class Manager:
     def _build_zip(self, job) -> str:
         path = S.ZIPS / f"{job['id']}.zip"
         files = []
+        root = self.job_dir(job)
         for t in list(job["tracks"]):
             for key in ("file", "mp3"):
                 f = self.store.file(t[key]) if t.get(key) else None
@@ -453,7 +626,7 @@ class Manager:
                 with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:   # audio is already compressed
                     for p in files:
                         try:
-                            z.write(p, os.path.basename(p))
+                            z.write(p, os.path.relpath(p, root))      # keeps the subfolders of a playlist
                         except FileNotFoundError:     # the cache cleaner got there first
                             pass
                     z.writestr("tracklist.txt", self.tracklist_text(job))
@@ -470,7 +643,12 @@ class Manager:
     @staticmethod
     def tracklist_text(job) -> str:
         lines = [job["title"], job["url"], ""]
-        lines += [f"{t['index']:02d}. {t['artist']} - {t['title']}" for t in job["tracks"]]
+        row = lambda t: f"{t.get('no', t['index']):02d}. {t['artist']} - {t['title']}"
+        lines += [row(t) for t in job["tracks"] if t.get("part") is None]
+        for p in job.get("parts") or []:
+            if p["status"] != "song":
+                lines += ["", f"{p['index']:02d}. {p['title']}", p["url"]]
+                lines += ["  " + row(t) for t in job["tracks"] if t.get("part") == p["index"]]
         return "\n".join(lines) + "\n"
 
     # ---------- cache ----------
