@@ -142,16 +142,19 @@ def parse_line(line: str) -> Optional[tuple[str, str, Optional[int]]]:
 RELEASED_RE = re.compile(r"\breleased\s+(?:on\s+)?(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d"
                          r"|\d{1,4}\b)", re.I)
 _ROLE = (r"(?:(?:lead|backing|back|electric|acoustic|bass|live|modular|upright|double|sound|video|stage)\s+)*"
-         r"(?:synth(?:s|esi[sz]ers?)?|guitars?|bass|drums?|percussions?|vocals?|voice|keys|keyboards?|piano|organ|flutes?|"
-         r"sax(?:ophone)?|trumpet|violin|cello|harp|didgeridoo|handpan|sitar|tabla|clarinet|trombone|electronics|"
+         r"(?:synth(?:s|esi[sz]ers?)?|(?:bass)?guitars?|bass|(?:hang)?drums?|percussions?|vocals?|voice|keys|keyboards?|piano|organ|flutes?|"
+         r"sax(?:ophone)?|trumpet|violin|cello|harp|didgeridoo|handpan|sitar|tabla|clarinet|trombone|electronic(?:s|a)|fuyara|(?:\w+\s+){0,2}singing|"
          r"programming|effects|fx|mix(?:ing|ed)?|master(?:ing|ed)?|record(?:ing|ed)|sound|engineer(?:ing)?|"
          r"produc(?:tion|er|ed)|artwork|visuals?|cameras?|edit(?:ing|or)|lights?|photos?|photography)(?:\s+by)?")
-CREDIT_RE = re.compile(rf"{_ROLE}(?:\s*(?:,|&|/|\+|\band\b)\s*{_ROLE})*", re.I)
+ROLE_RE = re.compile(_ROLE, re.I)
+ROLE_SEP_RE = re.compile(r"\s*[,&/+]\s*|\s+and\s+", re.I)
 
 
 def _is_credit(t: Track) -> bool:
-    """'Tibor – synths' or 'Mastering - Someone': who did what, not a song."""
-    return t.start is None and any(CREDIT_RE.fullmatch(x.strip()) for x in (t.artist, t.title))
+    """'Tibor – synths, vocals' or 'Mastering: Someone - Some Studio': who did what, not a song.
+    One known role in the list is enough: there is always an instrument missing from ROLE_RE."""
+    return t.start is None and any(ROLE_RE.fullmatch(part) for x in (t.artist, t.title)
+                                   for part in ROLE_SEP_RE.split(x.split(":")[0].strip()))
 
 
 def _drop_numbers(raws: list[str], tracks: list[Track], field_: str) -> None:

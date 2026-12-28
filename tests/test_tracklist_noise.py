@@ -45,3 +45,39 @@ def test_bare_track_numbers_are_dropped():
 def test_numbers_that_belong_to_a_name_stay():
     assert titles("Band - Album", chapters=["Intro", "7 Seconds", "99 Problems"]) == ["Intro", "7 Seconds", "99 Problems"]
     assert labels("50 Cent - In Da Club\nA - B\nC - D")[0] == "50 Cent - In Da Club"
+
+
+def test_a_real_line_up():
+    """The description of an album video, as published."""
+    assert labels("""https://operentzia.bandcamp.com/album/tuatara-psylosophy
+Óperentzia - Tuatara Psylosophy crew:
+
+Gábor Bánházi - drums, hangdrum, electronica
+Tibor Domokos - synths
+
+Guests:
+Dávid Teremi - bassguitar
+Gábor Biksi - bassguitar
+Miklós Paizs - fuyara, khoomei throat singing
+Gergely Császári - guitar, clarinet
+Márton Bakai - violin
+Tomi Hosszú - bass synth
+Szabolcs Máté - synths
+Mag Instruments - Hangdrum
+
+cover: Leszek Kostuj
+recordings: Gabor Banhazi and Tibor Domokos
+mixing, mastering: Gabor Banhazi- Zengőkert studio""") == []
+
+
+def test_a_real_album_with_a_release_line():
+    got = labels("""Hinkstep - Open Heart, released February 14, 2023, Mystic Sound Records.
+Hinkstep is back with his Nordic narration. The album includes the original tracks and remixes made by Mystic Sound residents.
+1. Hinkstep - Open Heart
+2. Hinkstep - Chasing The Dragon
+3. Hinkstep - Lucky
+4. Hinkstep - Eyes Goodbye
+5. Hinkstep - Chasing The Dragon (Chronos Remix)
+6. Hinkstep - Lucky (Dreaming Cooper Remix)
+7. Hinkstep - Open Heart (Jeremy's Aura Remix)""")
+    assert len(got) == 7 and got[0] == "Hinkstep - Open Heart" and got[-1].endswith("(Jeremy's Aura Remix)")
