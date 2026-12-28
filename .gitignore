@@ -8,3 +8,4 @@ dist/
 extra.env
 *.pem
 browser/
+.pytest_cache/
