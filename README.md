@@ -271,3 +271,8 @@ To build locally:
 pip install . "yt-dlp[default]" pyinstaller
 cd packaging && pyinstaller --noconfirm --distpath ../dist --workpath ../build mixgrab.spec
 ```
+
+## Licence
+mixgrab's own code is under the [MIT licence](LICENSE).
+
+It uses libraries with their own licences. The Soulseek library, [aioslsk](https://pypi.org/project/aioslsk/), is GPL-3.0-or-later, and its dependency [mutagen](https://pypi.org/project/mutagen/) is GPL-2.0-or-later. The ready-made executables include aioslsk, so each executable as a whole is distributed under the GPL, version 3 or later. If you pass on an executable or another build that bundles these libraries, follow the GPL's terms.
