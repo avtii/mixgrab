@@ -1,0 +1,23 @@
+{
+	auto_https off
+	servers {
+		# HTTPS ends at the host's proxy, which reaches this server over a private address
+		trusted_proxies static private_ranges
+	}
+}
+
+:80 {
+	@ytlogin path /yt-login /yt-login/*
+	handle @ytlogin {
+		forward_auth mixgrab:8080 {
+			uri /api/authcheck
+			header_up -Upgrade
+			header_up -Connection
+		}
+		reverse_proxy mixgrab-browser:3000
+	}
+	handle {
+		encode gzip
+		reverse_proxy mixgrab:8080
+	}
+}

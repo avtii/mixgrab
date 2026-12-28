@@ -1,0 +1,61 @@
+# mixgrab on its own server (a Kargi S2: 2 vCPU, 4 GB RAM), with its own Caddy. install.sh sets this up.
+# The host publishes HTTPS and forwards plain HTTP to port 80 here. Data lives in /opt/mixgrab.
+name: mixgrab
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: mixgrab-caddy
+    restart: unless-stopped
+    ports: ["80:80"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    mem_limit: 128m
+    depends_on: [mixgrab]
+
+  mixgrab:
+    build: ../..                         # built from this checkout, so the server needs no registry login
+    image: mixgrab:local
+    container_name: mixgrab
+    restart: unless-stopped
+    env_file: /opt/mixgrab/.env
+    environment:
+      MIXGRAB_DATA: /data
+      POT_URL: http://mixgrab-pot:4416
+      BROWSER_PROFILE: /browser/Default
+      SLSK_PORT: "61234"                 # must match the ports published below
+    volumes:
+      - /opt/mixgrab/data:/data
+      - /opt/mixgrab/browser/.config/chromium:/browser:ro
+    ports:
+      - "61234:61234"        # Soulseek peers connect here (plain)
+      - "61235:61235"        # Soulseek obfuscated port
+    mem_limit: 1500m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on: [mixgrab-pot]
+
+  # Mints YouTube proof-of-origin tokens for yt-dlp. Internal only.
+  mixgrab-pot:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: mixgrab-pot
+    restart: unless-stopped
+    init: true
+    mem_limit: 512m
+
+  # The YouTube sign-in browser. Internal only: Caddy lets the signed-in owner through at /yt-login/.
+  mixgrab-browser:
+    image: lscr.io/linuxserver/chromium:latest
+    container_name: mixgrab-browser
+    restart: unless-stopped
+    environment:
+      PUID: "1000"                       # same uid as mixgrab, so it can read the profile
+      PGID: "1000"
+      TZ: Etc/UTC
+      SUBFOLDER: /yt-login/
+      TITLE: mixgrab - YouTube sign-in
+      CHROME_CLI: --password-store=basic https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F
+    volumes:
+      - /opt/mixgrab/browser:/config
+    shm_size: 1gb
+    security_opt: [seccomp:unconfined]
+    mem_limit: 1500m
