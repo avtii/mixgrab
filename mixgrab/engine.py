@@ -19,7 +19,7 @@ from . import youtube
 from .identify import find_ffmpeg
 from .soulseek import LOSSLESS, PARTIAL, STATUS_CB, Downloader, safe_name, track_prefix
 from .throttle import Slots, Throttle
-from .tracklist import UNKNOWN, Track
+from .tracklist import UNKNOWN, Part, Track
 
 log = logging.getLogger("mixgrab")
 YT_TAG = youtube.SITES["youtube"].tag
@@ -285,7 +285,7 @@ def probe_duration(audio: str) -> int:
 
 def identify_reason(tl, mode: str, ic: dict) -> Optional[str]:
     """Why the audio should be identified ('auto' | 'always' | 'never'), or None to skip."""
-    if mode == "never":
+    if mode == "never" or tl.playlist:                # a playlist has no audio of its own, its parts do
         return None
     if mode == "always":
         return "requested"
@@ -299,12 +299,13 @@ def identify_reason(tl, mode: str, ic: dict) -> Optional[str]:
 async def identify_into(tl, url: str, work: str, ic: dict,
                         on_audio=lambda done, total: None,
                         on_clips=lambda done, total, matches, wait=0: None,
-                        on_track=None) -> tuple[list, bool]:
+                        on_track=None, pacer=None) -> tuple[list, bool]:
     """Download the mix audio, fingerprint it and merge confident matches into tl.tracks.
     Answers are kept in `work`, so running again after an interruption resumes the scan.
     on_track(Track) hears each song the moment it is confident (heard min_hits times) and not
     already in the tracklist, so it can be downloaded while the scan goes on; index is 0 there,
     the final numbers come with the merged tl.tracks.
+    pacer: one identify.Pacer for several mixes in a row (see scan).
     Returns (low-confidence hits heard only once, complete). complete is False when Shazam kept
     rate-limiting and the scan stopped early; running again continues it."""
     import json
@@ -336,7 +337,8 @@ async def identify_into(tl, url: str, work: str, ic: dict,
     except (TypeError, ValueError):
         step = 90
     hits, complete = await scan(audio, duration, step, progress=on_clips, fallbacks=recognizers(ic),
-                      cache=os.path.join(work, "clips.json"), skip=listed_spans(tl.tracks), on_hit=on_hit)
+                      cache=os.path.join(work, "clips.json"), skip=listed_spans(tl.tracks), on_hit=on_hit,
+                      pacer=pacer)
     with open(os.path.join(work, "hits.json"), "w", encoding="utf-8") as f:
         json.dump([h.__dict__ for h in hits], f, indent=1, ensure_ascii=False)
     found, maybe = hits_to_tracks(hits, ic.get("min_hits", 2), duration)
@@ -344,6 +346,63 @@ async def identify_into(tl, url: str, work: str, ic: dict,
     tl.tracks = merge(tl.tracks, found)
     tl.found_in += f" + audio ID ({len(tl.tracks) - before} added{'' if complete else ', stopped early'})"
     return maybe, complete
+
+
+def shazam_spent(pacer, ic: dict) -> bool:
+    """Shazam has refused for good in this run and no other recognizer is set up: a scan would hear nothing."""
+    from .identify import recognizers
+    return pacer.closed and not recognizers(ic)
+
+
+def part_folders(parts: list[Part]) -> dict[int, str]:
+    """Part.index -> its folder name inside the playlist's folder; two parts never share one."""
+    out, used = {}, set()
+    for p in parts:
+        base = name = safe_name(p.title)
+        n = 2
+        while name.lower() in used:
+            name, n = f"{base} ({n})", n + 1
+        used.add(name.lower())
+        out[p.index] = name
+    return out
+
+
+# The finished identification of one set of a playlist, kept in its work folder. Without it, running the
+# playlist again after a rate limit would listen to the sets already done first, and never get further.
+IDENTIFIED = "identified.json"
+
+
+def save_identified(work: str, url: str, mode: str, tl) -> None:
+    """Remember a completed scan's tracklist and drop the audio and the clip answers."""
+    import json
+    import shutil
+    if not tl.tracks:                                  # nothing heard (offline?): listen again next time
+        shutil.rmtree(work, ignore_errors=True)
+        return
+    try:
+        for n in os.listdir(work):
+            os.remove(os.path.join(work, n))
+        with open(os.path.join(work, IDENTIFIED), "w", encoding="utf-8") as f:
+            json.dump({"url": url, "mode": mode, "found_in": tl.found_in,
+                       "tracks": [[t.artist, t.title, t.start, t.length] for t in tl.tracks]}, f, ensure_ascii=False)
+    except OSError as e:
+        log.debug("could not save the identified tracklist: %s", e)
+
+
+def load_identified(work: str, url: str, mode: str, tl) -> bool:
+    """Fill tl from an earlier run's completed scan of the same set. --identify ('always') accepts only a
+    scan that was itself made with it."""
+    import json
+    try:
+        with open(os.path.join(work, IDENTIFIED), encoding="utf-8") as f:
+            d = json.load(f)
+        if d["url"] != url or (mode == "always" and d["mode"] != "always"):
+            return False
+        tl.tracks = [Track(i, a, t, start, length) for i, (a, t, start, length) in enumerate(d["tracks"], 1)]
+        tl.found_in = d["found_in"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
 
 
 def to_mp3(ffmpeg: str, src: str, bitrate: int = 320) -> str:

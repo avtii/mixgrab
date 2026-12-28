@@ -1,7 +1,8 @@
 """Find the tracklist of a YouTube / SoundCloud / Mixcloud mix, DJ set or playlist.
 
 Sources, in order of trust (Mixcloud first uses the tracklist it shows under the show):
-  1. YouTube playlist entries (when the URL is a playlist)
+  1. Playlist entries (when the URL is a playlist): a short one is a song, a long one is an album or
+     a set with a tracklist of its own (Part), found the same way as for a single link
   2. Video chapters
   3. Video description
   4. Comments (uploader's / pinned first, then the one with the most tracks)
@@ -16,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 
@@ -37,19 +39,31 @@ class Track:
 
 
 @dataclass
+class Part:
+    """A long playlist entry: probably an album or a DJ set. open_part() reads its own tracklist."""
+    index: int                       # its place in the playlist (songs and parts share one numbering)
+    title: str
+    url: str
+    duration: Optional[int] = None
+    song: Optional[Track] = None     # the entry read as one song, in case it turns out to be just that
+
+
+@dataclass
 class Tracklist:
     source_title: str
     found_in: str
     tracks: list[Track] = field(default_factory=list)
     duration: Optional[int] = None
     unknown: int = 0          # "ID - ID" style placeholder lines in the source
+    playlist: bool = False    # the link is a playlist: tracks are its songs, parts its albums and sets
+    parts: list[Part] = field(default_factory=list)
 
     def looks_incomplete(self, max_avg_len: int = 600) -> bool:
         if not self.tracks:
             return True
         if self.unknown:
             return True
-        if self.found_in == "playlist entries" or not self.duration:
+        if self.playlist or not self.duration:
             return False
         return self.duration / len(self.tracks) > max_avg_len
 
@@ -300,8 +314,43 @@ def _ydl(extra: dict) -> yt_dlp.YoutubeDL:
     return yt_dlp.YoutubeDL(opts)
 
 
-def fetch_tracklist(url: str, log=print, online: bool = True) -> Tracklist:
-    with _ydl({"extract_flat": "in_playlist"}) as ydl:
+class LinkError(RuntimeError):
+    """The link can't be used as it is; the message says what to paste instead."""
+
+
+MIX_ENTRIES = 25      # a YouTube Mix goes on for as long as you ask: how many entries to take by default
+
+
+def is_youtube_mix(url: str) -> bool:
+    """A Mix / radio YouTube makes up on the spot (list=RD...). RDCLAK... are ordinary, edited playlists."""
+    u = urlparse(url)
+    lst = (parse_qs(u.query).get("list") or [""])[0]
+    return bool(re.search(r"(^|\.)(youtube\.com|youtu\.be)$", u.hostname or "", re.I)) \
+        and lst.startswith("RD") and not lst.startswith("RDCLAK")
+
+
+def openable_url(url: str) -> str:
+    """YouTube has no page for a bare Mix link (playlist?list=RD<video id>: "This playlist type is
+    unviewable"), only for a video playing in that Mix, so name the video the Mix was made from."""
+    if not is_youtube_mix(url):
+        return url
+    u = urlparse(url)
+    q = parse_qs(u.query)
+    if q.get("v") or (u.hostname or "").lower().endswith("youtu.be"):
+        return url
+    m = re.fullmatch(r"RD(?:MM|AMVM)?([\w-]{11})", q["list"][0])
+    if not m:
+        raise LinkError("YouTube can't open this Mix from its link alone. Play a video in the Mix and "
+                        "paste that page's address (the one with both v= and list= in it).")
+    return f"https://www.youtube.com/watch?v={m.group(1)}&list={q['list'][0]}"
+
+
+def fetch_tracklist(url: str, log=print, online: bool = True, max_entries: Optional[int] = None) -> Tracklist:
+    """max_entries: read only that many entries of a playlist (default: all; MIX_ENTRIES of a YouTube Mix)."""
+    mix = is_youtube_mix(url)
+    url = openable_url(url)
+    limit = max_entries or (MIX_ENTRIES if mix else None)
+    with _ydl({"extract_flat": "in_playlist", **({"playlistend": limit} if limit else {})}) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
         raise RuntimeError("couldn't read anything from that link")
@@ -322,6 +371,8 @@ def fetch_tracklist(url: str, log=print, online: bool = True) -> Tracklist:
                       or (getattr(found, "verified", False) and len(found.tracks) >= 0.6 * len(tl.tracks))
                       or (len(found.tracks) == len(tl.tracks) and found.unknown < tl.unknown)):
             return found
+    if tl.playlist and mix:
+        tl.found_in += f" (YouTube Mix, first {limit})"
     return tl
 
 
@@ -368,9 +419,8 @@ _MIXCLOUD_Q = """query($l: CloudcastLookup!) { cloudcastLookup(lookup: $l) { sec
 def _from_mixcloud(info: dict) -> Optional[Tracklist]:
     """The tracklist Mixcloud shows under a show (its public API returns it empty; the site's GraphQL doesn't)."""
     import json
-    import urllib.parse
     import urllib.request
-    parts = [p for p in urllib.parse.urlparse(info.get("webpage_url") or "").path.split("/") if p]
+    parts = [p for p in urlparse(info.get("webpage_url") or "").path.split("/") if p]
     if len(parts) < 2:
         return None
     body = json.dumps({"query": _MIXCLOUD_Q,
@@ -402,24 +452,66 @@ def _from_mixcloud(info: dict) -> Optional[Tracklist]:
     return Tracklist(info.get("title") or "mix", "Mixcloud tracklist", tracks, total, unknown)
 
 
+LONG_ENTRY = 20 * 60       # a playlist entry this long is opened as an album or a set
+SHORT_ALBUM = 10 * 60      # ...or this long, when its title says it is one
+LONG_SONG = 30 * 60        # up to here, an entry with no tracklist and no hint in its title is one long song
+ALBUM_RE = re.compile(r"\b(?:full\s+(?:set|mix)|(?:dj|live)[\s-]+(?:set|mix)|mix\s?tape|megamix|EP|LP|"
+                      r"album(?!\s+(?:version|edit|mix)))\b", re.I)
+SET_RE = re.compile(r"\b(?:mix|set|live|session|sessions|podcast|radio|episode|b2b|boiler\s+room|festival|"
+                    r"essential|compilation|hours?|mixed\s+by)\b|@", re.I)
+
+
+def is_long(e: dict) -> bool:
+    """A playlist entry to open for a tracklist of its own, rather than take as one song."""
+    secs = e.get("duration") or 0
+    if not secs:
+        return e.get("ie_key") == "Mixcloud"      # Mixcloud holds shows and sets, not single songs
+    return secs >= LONG_ENTRY or (secs >= SHORT_ALBUM and bool(ALBUM_RE.search(e.get("title") or "")))
+
+
+def _entry_song(n: int, e: dict) -> Optional[Track]:
+    """A playlist entry read as one song."""
+    p = parse_line(e["title"])
+    if p:
+        return Track(n, p[0], p[1], None, e.get("duration"))
+    if e.get("channel") or e.get("uploader"):
+        # "Title" uploaded by "Artist - Topic" (YouTube Music auto channels) or the artist (SoundCloud sets)
+        ch = re.sub(r"\s*-\s*Topic$", "", e.get("channel") or e.get("uploader") or "")
+        return Track(n, ch, VIDEO_JUNK_RE.sub("", e["title"]).strip(), None, e.get("duration"))
+    return None
+
+
+def open_part(part: Part, log=print) -> Optional[Tracklist]:
+    """The tracklist of a long playlist entry, found the way a single link's is. It may be empty: a set
+    nobody wrote a tracklist for. None: no tracklist, and the entry looks like one long song."""
+    tl = fetch_tracklist(part.url, log)
+    secs = tl.duration = tl.duration or part.duration
+    if not tl.tracks and part.song and secs and (
+            secs < LONG_ENTRY or (secs < LONG_SONG and not SET_RE.search(part.title)
+                                  and not ALBUM_RE.search(part.title))):
+        return None
+    return tl
+
+
 def _from_youtube(url: str, info: dict, log) -> Tracklist:
     title = info.get("title") or url
 
-    # 1. Playlist: each entry title is a track
+    # 1. Playlist: each short entry is a song, each long one an album or a set
     if info.get("_type") == "playlist":
-        tracks = []
+        tracks, parts, links = [], [], set()
         for e in info.get("entries") or []:
-            if not isinstance(e, dict):                # deleted/private videos come back as None
+            if not isinstance(e, dict) or not e.get("title"):    # deleted/private videos come back as None
                 continue
-            p = parse_line(e.get("title") or "")
-            if p:
-                tracks.append(Track(len(tracks) + 1, p[0], p[1], None, e.get("duration")))
-            elif e.get("title") and (e.get("channel") or e.get("uploader")):
-                # "Title" uploaded by "Artist - Topic" (YouTube Music auto channels) or the artist (SoundCloud sets)
-                ch = re.sub(r"\s*-\s*Topic$", "", e.get("channel") or e.get("uploader") or "")
-                tracks.append(Track(len(tracks) + 1, ch, VIDEO_JUNK_RE.sub("", e["title"]).strip(),
-                                    None, e.get("duration")))
-        return Tracklist(title, "playlist entries", tracks)
+            n = len(tracks) + len(parts) + 1
+            song = _entry_song(n, e)
+            link = e.get("webpage_url") or e.get("url")
+            if link and is_long(e):
+                if link not in links:             # the same set twice: once is enough
+                    links.add(link)
+                    parts.append(Part(n, e["title"], link, int(e.get("duration") or 0) or None, song))
+            elif song:
+                tracks.append(song)
+        return Tracklist(title, "playlist entries", tracks, playlist=True, parts=parts)
 
     total = info.get("duration")
 

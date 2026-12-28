@@ -66,6 +66,7 @@ ready
 mixgrab "https://www.youtube.com/watch?v=-AuOAMND-qY"   # find tracklist + download everything
 mixgrab URL --dry-run                                   # just show the tracklist
 mixgrab URL --only 3,7                                  # download only some tracks
+mixgrab URL --max-entries 40                            # only the first 40 entries of a playlist
 mixgrab URL --identify                                  # always identify songs from the audio
 mixgrab URL --tracklist my_list.txt                     # your own "Artist - Title" lines
 mixgrab URL --no-youtube                                # no [YT] fallback
@@ -135,6 +136,24 @@ To make a `cookies.txt` by hand instead:
 
 Recent Chrome versions on Windows encrypt their cookies, so `--cookies-from-browser` works best with Firefox. On Windows with Chrome, use the file instead.
 
+### Playlists with albums and sets in them
+A playlist can mix songs, albums and DJ sets. Its songs go in the playlist's folder, and each album or set gets a subfolder with its own `tracklist.txt`, `playlist.m3u` and `missing.txt`:
+```
+My playlist/
+  01 - Artist - Song.flac
+  Some Artist - Some Album (Full Album)/
+    01 - Some Artist - First Track.flac
+  Some DJ @ Some Festival/
+    01 - Artist - Title.flac
+```
+- An entry of 20 minutes or more is opened as an album or a set, and so is one of 10 minutes or more whose title says album, EP, DJ set or similar. Its tracklist is found the way a single link's is.
+- An entry under 30 minutes with no tracklist and nothing in its title that suggests a set is taken as one long song.
+- Sets without a written tracklist are identified from the audio, one at a time, after everything else. This takes a while with many sets; `--no-identify` skips it. If Shazam refuses for good, mixgrab still downloads the rest. Run the same command later (or press **Resume** in the web app) and it carries on with the sets that are left.
+- `--only 2,5` picks entries of the playlist, so `--only 5` can be one whole album.
+- `--max-entries 40` reads only the first 40 entries. In the web app, fill in **Playlist entries**. To set it for every run, use `[playlist] max_entries` in `config.toml`.
+
+**YouTube Mixes** (links with `list=RD…`) are made up by YouTube on the spot and never end, so mixgrab takes the first 25 entries unless you ask for another number. YouTube may pick different entries each time and for each viewer.
+
 ## How the tracklist is found
 1. **Playlist URL**: each entry's title becomes a track. SoundCloud and Mixcloud playlists don't include the titles, so mixgrab opens every entry to read them; a long playlist takes a while.
 2. **The video itself**: mixgrab checks, in order:
@@ -189,6 +208,9 @@ fallback = true
 quality = "0"               # LAME VBR 0 (best) .. 9, or a bitrate like "320"
 cookies = "~/cookies.txt"   # or run once with --cookies FILE
 # cookies_from_browser = "firefox"
+
+[playlist]
+max_entries = 40            # default: all entries (25 for a YouTube Mix)
 
 [identify]
 audd_token = ""             # https://audd.io
