@@ -3,6 +3,8 @@ name = "mixgrab"
 version = "0.3.3"
 description = "YouTube DJ mix/album/playlist -> tracklist (YouTube, MixesDB, MusicBrainz or audio ID) -> Soulseek downloads, YouTube fallback, MP3 copies"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["yt-dlp", "aioslsk>=1.7", "shazamio", "rich", "aiohttp"]
 
 [project.optional-dependencies]
@@ -13,7 +15,7 @@ mixgrab = "mixgrab.cli:main"
 mixgrab-web = "mixgrab.web.app:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
