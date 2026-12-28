@@ -36,6 +36,27 @@ def tracklist_table(tl: Tracklist) -> None:
     console.print()
 
 
+def playlist_table(songs, parts, lists, failed, folders, found_in: str) -> None:
+    """What a playlist holds: its songs, and its albums and sets with the subfolder each one gets."""
+    t = Table(title=f"[bold]{len(songs)} songs, {len(parts)} albums or sets[/] [dim]· from {esc(found_in)}[/]",
+              title_justify="left", box=None, pad_edge=False, show_header=False)
+    t.add_column(justify="right", style="dim")
+    t.add_column()
+    t.add_column(style="dim")
+    rows = [(s.index, f"[bold]{esc(s.artist)}[/] – {esc(s.title)}", "") for s in songs]
+    for p in parts:
+        if p.index in failed:
+            what = f"[red]couldn't open it[/]: {esc(failed[p.index])}"
+        else:
+            l = lists[p.index]
+            what = f"{len(l.tracks)} tracks from {esc(l.found_in)}" if l.tracks else "no written tracklist"
+        rows.append((p.index, f"[cyan]{esc(folders[p.index])}/[/]", what))
+    for n, name, what in sorted(rows):
+        t.add_row(f"{n:02d}", name, what)
+    console.print(t)
+    console.print()
+
+
 class IdentifyProgress:
     def __init__(self, live: bool = True):
         self.p = Progress(TextColumn("{task.description}"), BarColumn(bar_width=30),

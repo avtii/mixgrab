@@ -13,7 +13,8 @@ import tomllib
 from pathlib import Path
 
 from . import __version__
-from .tracklist import Tracklist, fetch_tracklist, is_bot_check, load_tracklist_file, use_cookies
+from .tracklist import (MIX_ENTRIES, LinkError, Tracklist, fetch_tracklist, is_bot_check, is_youtube_mix,
+                        load_tracklist_file, open_part, use_cookies)
 from .youtube import SITES
 
 CONFIG_DIR = Path(os.environ.get("MIXGRAB_HOME", Path.home() / ".mixgrab"))
@@ -55,6 +56,8 @@ auto = true                 # identify from audio when the tracklist is missing 
 step = 90                   # seconds between sampled clips (then in-between ones where songs change)
 min_hits = 2                # a song must match in this many clips to count
 max_avg_track_len = 600     # tracklist with fewer tracks than duration/this = incomplete
+# [playlist]
+# max_entries = 25          # read only this many entries of a playlist (default: all; 25 for a YouTube Mix)
 # [throttle]                # go easy on the home network (on unless you say otherwise; T switches it while downloading)
 # enabled = true
 # speed = 2.0               # MB/s cap, for Soulseek and for YouTube/SoundCloud each
@@ -225,9 +228,164 @@ def throttle_warning(th, keys_ok: bool) -> None:
                   f"(always: [bold]\\[throttle] enabled = false[/] in {esc(str(CONFIG_PATH))}).[/]")
 
 
+NO_TRACKS = "[red]No tracks found.[/] Pass --tracklist FILE with 'Artist - Title' lines, or try --identify."
+
+
+class Session:
+    """What one run shares between the tracklists it downloads (a mix, or all the parts of a playlist)."""
+
+    def __init__(self, cfg: dict, args, th, note):
+        from .engine import Engine
+        self.cfg, self.args, self.th, self.note = cfg, args, th, note
+        self.eng = Engine(cfg, None, th)       # fails early (no ffmpeg...) before anything connects
+        self.dl = None
+
+    async def connect(self) -> bool:
+        """Log in to Soulseek. False: it failed and there is nothing to fall back to."""
+        from .soulseek import Downloader
+        from .ui import console, esc
+        cfg = self.cfg
+        dl = Downloader(cfg, os.path.expandvars(os.path.expanduser(cfg["download_dir"])), self.th)
+        with console.status(f"Connecting to Soulseek as {cfg['soulseek']['username']}…"):
+            try:
+                await dl.__aenter__()          # cleans up after itself when it fails
+                self.dl = self.eng.dl = dl
+            except Exception as e:
+                if not (cfg["youtube"]["fallback"] or cfg["soundcloud"]["fallback"]):
+                    console.print(f"[red]Soulseek login failed:[/] {esc(str(e))}")
+                    return False
+                console.print(f"[yellow]Soulseek login failed ({esc(str(e))}); using YouTube/SoundCloud only.[/]")
+        return True
+
+    async def disconnect(self) -> None:
+        from .ui import console
+        if not self.dl:
+            return
+        with console.status("Disconnecting…"):
+            try:
+                await self.dl.__aexit__(None, None, None)
+            except Exception as e:             # the downloads are done: still write the playlist
+                log.warning("Soulseek disconnect failed: %s", e)
+
+    def _hook(self, ui) -> None:
+        self.eng.on_status = ui.status
+        if self.dl:
+            self.dl.on_status = ui.status
+
+    async def _one(self, ui, t, out_dir: str):
+        from .engine import Fetched
+        try:
+            r = await self.eng.fetch(t, out_dir)
+        except Exception as e:
+            log.debug("[%02d] error", t.index, exc_info=True)
+            r = Fetched(None, None, "", f"error: {e}")
+        if r.path:
+            note = os.path.splitext(r.path)[1].lstrip(".") + (" +mp3" if r.mp3 else "") + (SITES[r.source].tag if r.source in SITES else "")
+            ui.status(t.index, "skip" if r.source == "cache" else "done", note=note)
+        else:
+            ui.status(t.index, "missing", note=r.msg)
+        return r
+
+    async def download(self, tracks: list, out_dir: str) -> dict:
+        """Fetch a finished tracklist. Returns track index -> Fetched."""
+        from .ui import DownloadProgress
+        with DownloadProgress(tracks, footer=self.note) as ui:
+            self._hook(ui)
+            got = await asyncio.gather(*(self._one(ui, t, out_dir) for t in tracks))
+        return {t.index: r for t, r in zip(tracks, got)}
+
+    async def identify_and_download(self, tl: Tracklist, url: str, out_dir: str, work: str, why: str,
+                                    pacer=None) -> tuple[dict, bool]:
+        """Identify a mix from its audio and fetch each song as soon as it is recognised.
+        Returns (track index -> Fetched, identification complete); tl.tracks holds the final list."""
+        from .engine import file_no_on_disk, identify_into, renumber
+        from .identify import song_key
+        from .tracklist import Track
+        from .ui import Board, console, esc, tracklist_table
+        console.print(f"[yellow]Identifying songs from the audio[/] [dim]({esc(why)}); "
+                      "each song downloads as soon as it is recognised[/]")
+        # rows are keyed by the order songs turn up; files get their final number at the end
+        rows: dict[str, tuple[Track, asyncio.Task]] = {}
+        with Board(self.note) as board:
+            self._hook(board.dl)
+
+            def start(t, final: bool = False) -> Track:
+                k = song_key(t)
+                if k not in rows:
+                    row = Track(len(rows) + 1, t.artist, t.title, t.start, t.length,
+                                file_no=t.index if final else file_no_on_disk(out_dir, t))
+                    board.dl.add(row, num=f"{t.index:02d}" if final else "··")
+                    rows[k] = (row, asyncio.create_task(self._one(board.dl, row, out_dir)))
+                return rows[k][0]
+
+            for t in tl.tracks:                # the songs the tracklist already names go first
+                start(t)
+            try:
+                maybe, complete = await identify_into(tl, url, work, self.cfg["identify"],
+                                                      self.th.meter(board.id.on_audio), board.id.on_clips,
+                                                      on_track=start, pacer=pacer)
+            except BaseException:
+                for _, task in rows.values():
+                    task.cancel()
+                await asyncio.gather(*(task for _, task in rows.values()), return_exceptions=True)
+                raise
+            board.id.note(f"done · {len(tl.tracks)} tracks" if complete
+                          else "[yellow]stopped early: Shazam kept rate-limiting[/]")
+            for t in tl.tracks:                # the final numbers; and any song the merge kept but never announced
+                board.dl.number(start(t, final=True).index, t.index)
+            await asyncio.gather(*(task for _, task in rows.values()))
+        results = {}
+        for t in tl.tracks:
+            row, task = rows[song_key(t)]
+            results[t.index] = renumber(out_dir, row, t, task.result())
+        extra = [row for k, (row, _) in rows.items() if k not in {song_key(t) for t in tl.tracks}]
+        if extra:                              # a near-duplicate the final merge dropped
+            log.info("not in the final tracklist, left as is: %s", ", ".join(r.label for r in extra))
+        identify_notes(maybe, complete)
+        tracklist_table(tl)
+        return results, complete
+
+
+def identify_notes(maybe: list, complete: bool) -> None:
+    from .ui import console, esc, fmt_ts
+    if not complete:
+        console.print("[yellow]Shazam kept rate-limiting, so identification stopped early.[/] "
+                      "Run the same command again later: it carries on from where it stopped.")
+    if maybe:
+        console.print("[dim]Low-confidence (heard once, skipped):[/]")
+        for h in maybe:
+            console.print(f"[dim]  ~{fmt_ts(h.at)}  {esc(h.artist)} – {esc(h.title)}[/]")
+    console.print()
+
+
+def write_tracklist(out_dir: str, tl: Tracklist, url: str, extra: list[tuple[int, str]] = ()) -> None:
+    """tracklist.txt; extra: more numbered lines (a playlist's albums and sets), sorted in with the songs."""
+    lines = sorted([(t.index, t.label) for t in tl.tracks] + list(extra))
+    with open(os.path.join(out_dir, "tracklist.txt"), "w", encoding="utf-8") as f:
+        f.write(f"{tl.source_title}\n{url}\nsource: {tl.found_in}\n\n")
+        f.writelines(f"{n:02d}. {label}\n" for n, label in lines)
+
+
+def write_results(out_dir: str, tracks: list, results: dict, all_tracks: list) -> int:
+    """playlist.m3u and missing.txt. Returns how many tracks are missing."""
+    missing = [t for t in tracks if not results[t.index].path]
+    write_m3u(out_dir, [(t, results[t.index].path) for t in all_tracks if t.index in results])
+    with open(os.path.join(out_dir, "missing.txt"), "w", encoding="utf-8") as f:
+        f.writelines(f"{t.index:02d}. {t.label}  ({results[t.index].msg})\n" for t in missing)
+    return len(missing)
+
+
+def write_m3u(out_dir: str, files: list) -> None:
+    with open(os.path.join(out_dir, "playlist.m3u"), "w", encoding="utf-8") as f:
+        f.write("#EXTM3U\n")
+        for t, path in files:
+            if path:
+                f.write(f"#EXTINF:-1,{t.label}\n{os.path.relpath(path, out_dir).replace(os.sep, '/')}\n")
+
+
 async def _run(args, keys) -> int:
-    from .engine import Engine, identify_into, identify_reason, with_defaults
-    from .ui import IdentifyProgress, DownloadProgress, ThrottleNote, console, esc, fmt_ts, header, summary, tracklist_table
+    from .engine import identify_into, identify_reason, with_defaults
+    from .ui import IdentifyProgress, ThrottleNote, console, esc, header, summary, tracklist_table
     cfg = with_defaults(load_config())
     th = make_throttle(cfg, args)
     if th is None:
@@ -249,6 +407,11 @@ async def _run(args, keys) -> int:
         except ValueError as e:
             console.print(f"[red]{esc(str(e))}[/]")
             return 1
+    limit = args.max_entries if args.max_entries is not None else cfg.get("playlist", {}).get("max_entries")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        console.print("[red]The number of playlist entries must be a whole number, 1 or more[/] "
+                      "(--max-entries, or \\[playlist] max_entries in config.toml).")
+        return 1
     setup_cookies(cfg, args)
 
     try:
@@ -256,52 +419,39 @@ async def _run(args, keys) -> int:
             if args.tracklist:
                 tl = load_tracklist_file(args.tracklist, args.title or "mix")
             else:
-                tl = await asyncio.to_thread(fetch_tracklist, args.url, lambda *a: None)
+                tl = await asyncio.to_thread(fetch_tracklist, args.url, lambda *a: None, max_entries=limit)
+    except LinkError as e:
+        console.print(f"[red]{esc(str(e))}[/]")
+        return 1
     except Exception as e:
         if not is_bot_check(e):
             raise
         console.print(BOT_HELP)
         return 3
-    header(args.title or tl.source_title, args.url)
+    title = args.title or tl.source_title
+    header(title, args.url)
+    if tl.playlist and limit is None and is_youtube_mix(args.url):
+        console.print(f"[dim]A YouTube Mix has no end, so only its first {MIX_ENTRIES} entries are taken "
+                      "(--max-entries N for more or fewer). YouTube may pick others next time.[/]")
     if not args.dry_run:
         throttle_warning(th, keys.ok)
+    if tl.parts:
+        return await _run_playlist(cfg, args, th, note, tl, title, keep)
 
-    title = args.title or tl.source_title
     out_dir = mix_folder(cfg, title, create=not args.dry_run)      # a dry run leaves the library alone
-    if args.dry_run:
-        from .soulseek import safe_name
-        work = os.path.join(CONFIG_DIR, "identify", safe_name(title))
-    else:
-        work = os.path.join(out_dir, ".identify")
+    work = work_folder(args, out_dir, title)
     ic = cfg["identify"]
-    mode = "always" if args.identify else "never" if (args.no_identify or not ic.get("auto", True)) else "auto"
-    why = None if args.tracklist else identify_reason(tl, mode, ic)
+    why = None if args.tracklist else identify_reason(tl, identify_mode(args, ic), ic)
     # download each song while the rest of the mix is still being identified; not for a dry run, nor
     # with --only (its numbers are the final ones, known only once identification is over)
     early = bool(why) and not args.dry_run and not keep
-    id_complete, maybe = True, []
-    no_tracks = "[red]No tracks found.[/] Pass --tracklist FILE with 'Artist - Title' lines, or try --identify."
-
-    def identify_notes():
-        if not id_complete:
-            console.print("[yellow]Shazam kept rate-limiting, so identification stopped early.[/] "
-                          "Run the same command again later: it carries on from where it stopped.")
-        if maybe:
-            console.print("[dim]Low-confidence (heard once, skipped):[/]")
-            for h in maybe:
-                console.print(f"[dim]  ~{fmt_ts(h.at)}  {esc(h.artist)} – {esc(h.title)}[/]")
-        console.print()
-
-    def write_tracklist():
-        with open(os.path.join(out_dir, "tracklist.txt"), "w", encoding="utf-8") as f:
-            f.write(f"{tl.source_title}\n{args.url}\nsource: {tl.found_in}\n\n")
-            f.writelines(f"{t.index:02d}. {t.label}\n" for t in tl.tracks)
+    id_complete = True
 
     if why and not early:
         console.print(f"[yellow]Identifying songs from the audio[/] [dim]({esc(why)})[/]")
         with IdentifyProgress() as ip:
             maybe, id_complete = await identify_into(tl, args.url, work, ic, th.meter(ip.on_audio), ip.on_clips)
-        identify_notes()
+        identify_notes(maybe, id_complete)
 
     tracks = tl.tracks
     if not early:
@@ -310,128 +460,212 @@ async def _run(args, keys) -> int:
             if why and id_complete and not args.keep_audio:
                 shutil.rmtree(work, ignore_errors=True)
             if not tl.tracks:
-                console.print(no_tracks)
+                console.print(NO_TRACKS)
                 return 1
             return 0
-        write_tracklist()
+        write_tracklist(out_dir, tl, args.url)
         if not tl.tracks:
-            console.print(no_tracks)
+            console.print(NO_TRACKS)
             return 1
         if keep:
             tracks = [t for t in tl.tracks if t.index in keep]
             if not tracks:
                 console.print(f"[red]--only {esc(args.only)} matches none of the {len(tl.tracks)} tracks.[/]")
                 return 1
+        if tl.playlist:
+            reuse_numbers(tracks, out_dir)
 
-    from .engine import Fetched, file_no_on_disk, renumber
-    from .identify import song_key
-    from .soulseek import Downloader
-    from .tracklist import Track
-    from .ui import Board
-    eng = Engine(cfg, None, th)                # fails early (no ffmpeg...) before anything connects
-    dl = Downloader(cfg, os.path.expandvars(os.path.expanduser(cfg["download_dir"])), th)
-    with console.status(f"Connecting to Soulseek as {cfg['soulseek']['username']}…"):
-        try:
-            await dl.__aenter__()              # cleans up after itself when it fails
-        except Exception as e:
-            if not (cfg["youtube"]["fallback"] or cfg["soundcloud"]["fallback"]):
-                console.print(f"[red]Soulseek login failed:[/] {esc(str(e))}")
-                return 1
-            console.print(f"[yellow]Soulseek login failed ({esc(str(e))}); using YouTube/SoundCloud only.[/]")
-            dl = None
-    results = {}
-
-    def hook(ui):
-        eng.on_status = ui.status
-        if dl:
-            dl.on_status = ui.status
-
-    async def one(ui, t) -> Fetched:
-        try:
-            r = await eng.fetch(t, out_dir)
-        except Exception as e:
-            log.debug("[%02d] error", t.index, exc_info=True)
-            r = Fetched(None, None, "", f"error: {e}")
-        if r.path:
-            note = os.path.splitext(r.path)[1].lstrip(".") + (" +mp3" if r.mp3 else "") + (SITES[r.source].tag if r.source in SITES else "")
-            ui.status(t.index, "skip" if r.source == "cache" else "done", note=note)
-        else:
-            ui.status(t.index, "missing", note=r.msg)
-        return r
-
+    s = Session(cfg, args, th, note)
+    if not await s.connect():
+        return 1
     try:
-        eng.dl = dl
         if early:
-            console.print(f"[yellow]Identifying songs from the audio[/] [dim]({esc(why)}); "
-                          "each song downloads as soon as it is recognised[/]")
-            # rows are keyed by the order songs turn up; files get their final number at the end
-            rows: dict[str, tuple[Track, asyncio.Task]] = {}
-            with Board(note) as board:
-                hook(board.dl)
-
-                def start(t, final: bool = False) -> Track:
-                    k = song_key(t)
-                    if k not in rows:
-                        row = Track(len(rows) + 1, t.artist, t.title, t.start, t.length,
-                                    file_no=t.index if final else file_no_on_disk(out_dir, t))
-                        board.dl.add(row, num=f"{t.index:02d}" if final else "··")
-                        rows[k] = (row, asyncio.create_task(one(board.dl, row)))
-                    return rows[k][0]
-
-                for t in tl.tracks:            # the songs the tracklist already names go first
-                    start(t)
-                try:
-                    maybe, id_complete = await identify_into(tl, args.url, work, ic, th.meter(board.id.on_audio),
-                                                             board.id.on_clips, on_track=start)
-                except BaseException:
-                    for _, task in rows.values():
-                        task.cancel()
-                    await asyncio.gather(*(task for _, task in rows.values()), return_exceptions=True)
-                    raise
-                board.id.note(f"done · {len(tl.tracks)} tracks" if id_complete
-                              else "[yellow]stopped early: Shazam kept rate-limiting[/]")
-                tracks = tl.tracks
-                for t in tracks:               # the final numbers; and any song the merge kept but never announced
-                    board.dl.number(start(t, final=True).index, t.index)
-                await asyncio.gather(*(task for _, task in rows.values()))
-            for t in tracks:
-                row, task = rows[song_key(t)]
-                results[t.index] = renumber(out_dir, row, t, task.result())
-            extra = [row for k, (row, _) in rows.items() if k not in {song_key(t) for t in tracks}]
-            if extra:                          # a near-duplicate the final merge dropped
-                log.info("not in the final tracklist, left as is: %s", ", ".join(r.label for r in extra))
-            identify_notes()
-            tracklist_table(tl)
+            results, id_complete = await s.identify_and_download(tl, args.url, out_dir, work, why)
+            tracks = tl.tracks
             if not tracks:
-                console.print(no_tracks)
+                console.print(NO_TRACKS)
                 return 1
-            write_tracklist()
+            write_tracklist(out_dir, tl, args.url)
         else:
-            with DownloadProgress(tracks, footer=note) as ui:
-                hook(ui)
-                got = await asyncio.gather(*(one(ui, t) for t in tracks))
-            results = {t.index: r for t, r in zip(tracks, got)}
+            results = await s.download(tracks, out_dir)
     finally:
-        if dl:
-            with console.status("Disconnecting…"):
-                try:
-                    await dl.__aexit__(None, None, None)
-                except Exception as e:             # the downloads are done: still write the playlist
-                    log.warning("Soulseek disconnect failed: %s", e)
+        await s.disconnect()
 
     if not args.keep_audio and id_complete:
         shutil.rmtree(os.path.join(out_dir, ".identify"), ignore_errors=True)
-    missing = [t for t in tracks if not results[t.index].path]
-    with open(os.path.join(out_dir, "playlist.m3u"), "w", encoding="utf-8") as f:
-        f.write("#EXTM3U\n")
-        for t in tl.tracks:
-            r = results.get(t.index)
-            if r and r.path:
-                f.write(f"#EXTINF:-1,{t.label}\n{os.path.basename(r.path)}\n")
-    with open(os.path.join(out_dir, "missing.txt"), "w", encoding="utf-8") as f:
-        f.writelines(f"{t.index:02d}. {t.label}  ({results[t.index].msg})\n" for t in missing)
+    missing = write_results(out_dir, tracks, results, tl.tracks)
     summary(tracks, results, out_dir)
     return 0 if not missing else 2
+
+
+def identify_mode(args, ic: dict) -> str:
+    return "always" if args.identify else "never" if (args.no_identify or not ic.get("auto", True)) else "auto"
+
+
+def work_folder(args, out_dir: str, *names: str) -> str:
+    """Where a mix's audio and clip answers go; names say which mix it is, for a dry run."""
+    from .soulseek import safe_name
+    if args.dry_run:
+        return os.path.join(CONFIG_DIR, "identify", *(safe_name(n) for n in names))
+    return os.path.join(out_dir, ".identify")
+
+
+def reuse_numbers(tracks: list, out_dir: str) -> None:
+    """A playlist changes between runs (a YouTube Mix every time): a song already here under another
+    number keeps it, instead of being downloaded again."""
+    from .engine import file_no_on_disk
+    for t in tracks:
+        t.file_no = file_no_on_disk(out_dir, t) or None
+
+
+async def _run_playlist(cfg: dict, args, th, note, tl: Tracklist, title: str, keep) -> int:
+    """A playlist with albums or sets in it: its songs go in the playlist's folder, each album or set in a
+    subfolder. --only picks playlist entries. One set is identified at a time, all through one Pacer, so
+    Shazam sees a single, evenly spaced listener however many sets there are."""
+    from .engine import identify_into, identify_reason, load_identified, part_folders, save_identified, shazam_spent
+    from .identify import SHAZAM_GAP, Pacer
+    from .ui import IdentifyProgress, console, esc, fmt_ts, playlist_table, summary, tracklist_table
+    folders = part_folders(tl.parts)                   # named before --only, so a folder never changes name
+    songs = [t for t in tl.tracks if not keep or t.index in keep]
+    parts = [p for p in tl.parts if not keep or p.index in keep]
+    if not songs and not parts:
+        console.print(f"[red]--only {esc(args.only)} matches none of the {len(tl.tracks) + len(tl.parts)} "
+                      "playlist entries.[/]")
+        return 1
+    ic = cfg["identify"]
+    mode = identify_mode(args, ic)
+
+    lists: dict[int, Tracklist] = {}                   # part index -> its tracklist
+    failed: dict[int, str] = {}                        # part index -> why it was left out or cut short
+    blocked = False
+    with console.status("") as st:
+        for n, p in enumerate(parts, 1):
+            if blocked:
+                failed[p.index] = "YouTube asked to sign in"
+                continue
+            st.update(f"Opening the albums and sets, {n} of {len(parts)}: {esc(p.title)}")
+            try:
+                got = await asyncio.to_thread(open_part, p, lambda *a: None)
+            except Exception as e:
+                blocked = is_bot_check(e)
+                failed[p.index] = "YouTube asked to sign in" if blocked else str(e).replace("ERROR: ", "")[:200]
+                continue
+            if got is None:                            # one long song after all
+                songs.append(p.song)
+            else:
+                lists[p.index] = got
+    if blocked:
+        console.print(BOT_HELP)
+    songs.sort(key=lambda t: t.index)
+    parts = [p for p in parts if p.index in lists or p.index in failed]
+    reasons = {i: identify_reason(l, mode, ic) for i, l in lists.items()}
+    playlist_table(songs, parts, lists, failed, folders, tl.found_in)
+    todo = [p for p in parts if reasons.get(p.index)]
+    if todo:
+        secs = sum(p.duration or lists[p.index].duration or 0 for p in todo)
+        console.print(f"[yellow]{len(todo)} to identify from the audio[/] [dim]({fmt_ts(secs)} of it), one at a time, "
+                      "after everything else. This can take a while; --no-identify skips it.[/]\n")
+    # everything with a written tracklist first; the sets Shazam has to listen to last
+    order = sorted((p for p in parts if p.index in lists), key=lambda p: (bool(reasons[p.index]), p.index))
+    pacer = Pacer(SHAZAM_GAP)
+    later = "Shazam kept rate-limiting; run the same command again later to identify the rest"
+
+    def heading(p):
+        console.print(f"\n[bold cyan]{p.index:02d}. {esc(p.title)}[/]")
+
+    if args.dry_run:
+        for p in order:
+            heading(p)
+            l, why = lists[p.index], reasons[p.index]
+            work = work_folder(args, "", title, folders[p.index])
+            if why and not load_identified(work, p.url, mode, l):
+                if shazam_spent(pacer, ic):
+                    failed[p.index] = later
+                else:
+                    try:
+                        with IdentifyProgress() as ip:
+                            maybe, complete = await identify_into(l, p.url, work, ic, th.meter(ip.on_audio),
+                                                                  ip.on_clips, pacer=pacer)
+                        identify_notes(maybe, complete)
+                        if not complete:
+                            failed[p.index] = later
+                        elif not args.keep_audio:
+                            save_identified(work, p.url, mode, l)
+                    except Exception as e:
+                        failed[p.index] = f"couldn't identify it: {str(e).replace('ERROR: ', '')[:200]}"
+            tracklist_table(l)
+        part_problems(parts, failed)
+        return 0 if songs or any(l.tracks for l in lists.values()) else 1
+
+    root = mix_folder(cfg, title)
+    all_results: dict[int, tuple[str, list, dict]] = {}    # part index -> (folder, tracks, results)
+    song_results: dict = {}
+    s = Session(cfg, args, th, note)
+    if not await s.connect():
+        return 1
+    try:
+        if songs:
+            reuse_numbers(songs, root)
+            song_results = await s.download(songs, root)
+        for p in order:
+            heading(p)
+            l, why = lists[p.index], reasons[p.index]
+            out = os.path.join(root, folders[p.index])
+            os.makedirs(out, exist_ok=True)
+            work = work_folder(args, out)
+            results = None
+            if why and load_identified(work, p.url, mode, l):
+                why = None
+            if why and shazam_spent(pacer, ic):
+                failed[p.index] = later
+            elif why:
+                try:
+                    results, complete = await s.identify_and_download(l, p.url, out, work, why, pacer)
+                    if not complete:
+                        failed[p.index] = later
+                    elif not args.keep_audio:
+                        save_identified(work, p.url, mode, l)
+                except Exception as e:                 # one bad set mustn't end the whole playlist
+                    log.debug("identifying %s failed", p.title, exc_info=True)
+                    failed[p.index] = f"couldn't identify it: {str(e).replace('ERROR: ', '')[:200]}"
+            if results is None:
+                tracklist_table(l)
+                results = await s.download(l.tracks, out) if l.tracks else {}
+            if not l.tracks:
+                failed.setdefault(p.index, "no tracklist found")
+            write_tracklist(out, l, p.url)
+            write_results(out, l.tracks, results, l.tracks)
+            all_results[p.index] = (out, l.tracks, results)
+    finally:
+        await s.disconnect()
+
+    tl.tracks = songs
+    write_tracklist(root, tl, args.url, [(p.index, f"{folders[p.index]}/") for p in parts])
+    files = [(t.index, [(t, song_results[t.index].path)]) for t in songs] \
+        + [(i, [(t, res[t.index].path) for t in tr]) for i, (_, tr, res) in all_results.items()]
+    write_m3u(root, [f for _, group in sorted(files, key=lambda x: x[0]) for f in group])
+    missing = [t for t in songs if not song_results[t.index].path]
+    with open(os.path.join(root, "missing.txt"), "w", encoding="utf-8") as f:
+        f.writelines(f"{t.index:02d}. {t.label}  ({song_results[t.index].msg})\n" for t in missing)
+        f.writelines(f"{p.index:02d}. {p.title}  ({failed[p.index]})\n" for p in parts if p.index in failed)
+    if songs:
+        summary(songs, song_results, root)
+    lost = len(missing)
+    for p in parts:
+        if p.index in all_results:
+            out, tr, res = all_results[p.index]
+            lost += sum(not res[t.index].path for t in tr)
+            if tr:
+                summary(tr, res, out)
+    part_problems(parts, failed)
+    return 2 if lost or failed else 0
+
+
+def part_problems(parts: list, failed: dict[int, str]) -> None:
+    from .ui import console, esc
+    for p in parts:
+        if p.index in failed:
+            console.print(f"[yellow]{p.index:02d}. {esc(p.title)}[/] [dim]— {esc(failed[p.index])}[/]")
 
 
 def sync(args) -> int:
@@ -545,11 +779,13 @@ def main() -> None:
     p.add_argument("--cookies-from-browser", metavar="BROWSER",
                    help="read YouTube cookies from firefox, safari, edge, chrome, brave…")
     p.add_argument("--out", help="download root (overrides config)")
-    p.add_argument("--title", help="folder name for this mix")
+    p.add_argument("--title", help="folder name for this mix or playlist")
     p.add_argument("--tracklist", help="text file with 'Artist - Title' lines (skip auto-detection)")
     p.add_argument("--identify", action="store_true", help="always identify songs from the audio")
     p.add_argument("--no-identify", action="store_true", help="never identify from audio")
-    p.add_argument("--only", help="track numbers to download, e.g. 1,4,7 or 3-9")
+    p.add_argument("--only", help="track numbers to download, e.g. 1,4,7 or 3-9 (for a playlist: its entries)")
+    p.add_argument("--max-entries", type=int, metavar="N",
+                   help=f"read only the first N entries of a playlist (default: all; {MIX_ENTRIES} for an endless YouTube Mix)")
     p.add_argument("--dry-run", action="store_true", help="show the tracklist, don't download")
     p.add_argument("--keep-audio", action="store_true", help="keep the downloaded mix audio")
     p.add_argument("--no-youtube", action="store_true", help="don't fall back to YouTube for tracks Soulseek lacks")

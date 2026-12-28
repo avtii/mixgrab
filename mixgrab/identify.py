@@ -325,13 +325,15 @@ def listed_spans(tracks: list[Track], hold: int = 180, margin: int = 15) -> list
 async def scan(audio: str, duration: int, step: int, parallel: int = 3,
                progress=lambda done, total, matches, wait=0: None, fallbacks: list | None = None,
                cache: str | None = None, skip: list[tuple[int, int]] | None = None,
-               refine: bool = True, on_hit=lambda hit: None) -> tuple[list[Hit], bool]:
+               refine: bool = True, on_hit=lambda hit: None, pacer: Pacer | None = None) -> tuple[list[Hit], bool]:
     """Fingerprint a clip every `step` seconds with Shazam, then (for a coarse step) a clip half-way
     between neighbours that disagree or both missed, which is where one song turns into the next.
     Stretches in `skip` (already in the tracklist) aren't sampled. Clips Shazam misses go to the
     keyed fallbacks. Every answer is saved to `cache`, so an interrupted scan picks up where it was.
     progress(done, total, matches, wait) gets wait > 0 while Shazam is rate-limiting us.
     on_hit(hit) hears each match as it comes in (cached ones too).
+    pacer: shared by several scans in a row, so the next one keeps the spacing the last one learned, and
+    doesn't start asking again once Shazam has refused for good.
     Returns (hits, complete); complete is False when Shazam kept refusing and the scan stopped early."""
     import aiohttp
     ffmpeg = find_ffmpeg()
@@ -355,7 +357,8 @@ async def scan(audio: str, duration: int, step: int, parallel: int = 3,
         st["wait"] = secs
         report()
 
-    pacer = Pacer(SHAZAM_GAP, on_wait)
+    pacer = pacer or Pacer(SHAZAM_GAP)
+    pacer.on_wait = on_wait
 
     def span_of(at: int):
         return next((("listed", a) for a, b in skip if a <= at < b), None)

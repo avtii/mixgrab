@@ -178,11 +178,12 @@ $("#new-form").addEventListener("submit", async (e) => {
   $("#new-err").textContent = "";
   const url = $("#url").value.trim();
   const identify = new FormData(e.target).get("identify");
+  const max_entries = parseInt($("#max-entries").value, 10) || null;
   const btn = e.target.querySelector("button[type=submit]");
   btn.disabled = true;
   try {
-    const job = await api("/api/jobs", { method: "POST", body: { url, identify } });
-    $("#url").value = "";
+    const job = await api("/api/jobs", { method: "POST", body: { url, identify, max_entries } });
+    $("#url").value = $("#max-entries").value = "";
     location.hash = `#/job/${job.id}`;
     refreshHistory();
   } catch (err) { $("#new-err").textContent = err.message; }
@@ -221,21 +222,23 @@ function renderJob(job) {
 
   const zip = $("#zip-btn");
   if (job.zip_url) { zip.href = job.zip_url; zip.classList.remove("hidden"); } else zip.classList.add("hidden");
-  $("#resume-btn").classList.toggle("hidden", !(job.status === "interrupted" || job.status === "error" || (job.status === "done" && job.tracks.some((t) => t.state === "expired"))));
+  $("#resume-btn").classList.toggle("hidden", !(job.status === "interrupted" || job.status === "error" || (job.status === "done" && (job.unfinished || job.tracks.some((t) => t.state === "expired")))));
   $("#del-btn").disabled = ACTIVE.has(job.status);
 
   // phase progress
   const ph = $("#phase");
   const p = job.progress || {};
   let label = "", info = "", frac = null;
-  if (job.status === "reading" || job.status === "queued") { label = JOB_LABEL[job.status]; info = "chapters, description, comments, MixesDB, MusicBrainz"; }
+  if (job.status === "reading" || job.status === "queued") { label = JOB_LABEL[job.status]; info = ((job.parts || []).length && job.note) || "chapters, description, comments, MixesDB, MusicBrainz"; }
   else if (job.status === "identifying") {
-    if (p.clips) {
+    if (p.busy) { label = "Identifying from audio"; info = "waiting for another search to finish listening"; }
+    else if (p.clips) {
       const [d, t, m, w] = p.clips; label = "Listening to the mix"; frac = t ? d / t : 0;
       info = `${d}/${t} clips · ${m} matches` + (w ? ` · Shazam is rate-limiting, waiting ${w}s` : "");
     }
     else if (p.audio) { const [d, t] = p.audio; label = "Downloading the mix audio"; info = t ? `${fmtBytes(d)} / ${fmtBytes(t)}` : fmtBytes(d); frac = t ? d / t : null; }
     else { label = "Identifying from audio"; info = job.note || ""; }
+    if ((job.parts || []).length && (p.clips || p.audio || p.busy)) label += `: ${job.note}`;
   } else if (job.status === "downloading") {
     const n = job.tracks.length, fin = job.tracks.filter((t) => ["done", "missing", "expired"].includes(t.state)).length;
     label = "Fetching tracks"; info = job.note || `${fin}/${n} finished`; frac = n ? fin / n : 0;
@@ -255,6 +258,7 @@ function renderJob(job) {
   const sc = done.filter((t) => t.origin === "soundcloud").length;
   const size = done.reduce((s, t) => s + (t.size || 0), 0);
   const sum = [];
+  if ((job.parts || []).length) sum.push(`${job.parts.length} albums or sets`);
   if (job.tracks.length) sum.push(`${done.length} of ${job.tracks.length} tracks`, fmtBytes(size));
   if (yt) sum.push(`${yt} from YouTube`);
   if (sc) sum.push(`${sc} from SoundCloud`);
@@ -263,13 +267,28 @@ function renderJob(job) {
   if (job.status === "error" && job.error) sum.push(job.error);
   $("#summary").textContent = sum.join(" · ");
 
-  if (state.editing == null) $("#tracks").replaceChildren(...job.tracks.map((t) => trackRow(job, t)));
+  if (state.editing == null) $("#tracks").replaceChildren(...trackRows(job));
 
   const maybe = $("#maybe");
   maybe.classList.toggle("hidden", !(job.maybe || []).length);
   $("#maybe-list").replaceChildren(...(job.maybe || []).map((h) =>
     el("li", {}, `~${fmtTs(h.at)}  ${h.artist} – ${h.title} `,
-      el("button", { class: "btn link", text: "fetch", onclick: () => addTrack(h.artist, h.title) }))));
+      el("button", { class: "btn link", text: "fetch", onclick: () => addTrack(h.artist, h.title, h.part) }))));
+}
+
+// a playlist's own songs, then each album or set under a heading of its own
+function trackRows(job) {
+  const rows = (part) => job.tracks.filter((t) => (t.part ?? null) === part).map((t) => trackRow(job, t));
+  return [...rows(null), ...(job.parts || []).flatMap((p) => [partRow(p), ...rows(p.index)])];
+}
+
+const PART_LABEL = { new: "waiting to be opened", waiting: "waiting to be identified from audio", identifying: "identifying from audio" };
+function partRow(p) {
+  const safe = /^https?:\/\//.test(p.url);
+  return el("li", { class: "part" },
+    el("span", { class: "num", text: p.index }),
+    el(safe ? "a" : "b", { href: safe ? p.url : null, target: "_blank", rel: "noopener noreferrer", text: p.title, title: p.title }),
+    el("span", { class: "note", text: PART_LABEL[p.status] || p.note || p.found_in }));
 }
 
 function trackRow(job, t) {
@@ -292,8 +311,8 @@ function trackRow(job, t) {
     acts.append(el("button", { class: "btn icon", title: "Edit artist/title and search again", onclick: () => editRow(job, t) }, icon("edit")));
     acts.append(el("button", { class: "btn icon", title: "Search again", onclick: () => retry(t.index) }, icon("retry")));
   }
-  return el("li", { class: "tr" },
-    el("span", { class: "num", text: t.index }),
+  return el("li", { class: "tr", "data-index": t.index },
+    el("span", { class: "num", text: t.no ?? t.index }),
     el("span", { class: "ts", text: fmtTs(t.start) }),
     el("div", { class: "name" },
       el("b", {}, el("span", { class: "t", text: t.title, title: t.title }), fmts),
@@ -307,7 +326,7 @@ function trackRow(job, t) {
 
 function editRow(job, t) {
   state.editing = t.index;
-  const row = [...$("#tracks").children][job.tracks.indexOf(t)];
+  const row = $(`#tracks [data-index="${t.index}"]`);
   const form = el("form", { class: "edit-row" },
     el("input", { name: "artist", value: t.artist, placeholder: "Artist", required: true }),
     el("input", { name: "title", value: t.title, placeholder: "Title", required: true }),
@@ -320,7 +339,7 @@ function editRow(job, t) {
     await retry(t.index, f.get("artist"), f.get("title"));
   });
   row.className = "tr editing";
-  row.replaceChildren(el("span", { class: "num", text: t.index }), form);
+  row.replaceChildren(el("span", { class: "num", text: t.no ?? t.index }), form);
   form.querySelector("input").focus();
 }
 
@@ -331,9 +350,9 @@ async function retry(index, artist, title) {
   } catch (err) { toast(err.message); }
 }
 
-async function addTrack(artist, title) {
+async function addTrack(artist, title, part) {
   try {
-    await api(`/api/jobs/${state.jobId}/tracks`, { method: "POST", body: { artist, title } });
+    await api(`/api/jobs/${state.jobId}/tracks`, { method: "POST", body: { artist, title, part: part ?? null } });
     toast("Added — searching");
     loadJob(state.jobId, { quiet: true });
   } catch (err) { toast(err.message); }

@@ -56,6 +56,8 @@
             <label><input type="radio" name="identify" value="always"><span>Always</span></label>
             <label><input type="radio" name="identify" value="never"><span>Never</span></label>
           </div>
+          <label class="limit" title="Playlists: read only this many entries. Empty: all of them (25 for an endless YouTube Mix)">
+            <span class="seg-label">Playlist entries</span><input id="max-entries" type="number" min="1" max="1000" placeholder="all"></label>
           <button class="btn primary" type="submit"><span class="i i-search"></span>Find tracks</button>
         </div>
         <p id="new-err" class="err"></p>
