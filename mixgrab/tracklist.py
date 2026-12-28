@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -304,6 +305,7 @@ def fetch_tracklist(url: str, log=print, online: bool = True) -> Tracklist:
         info = ydl.extract_info(url, download=False)
     if not info:
         raise RuntimeError("couldn't read anything from that link")
+    unread = _load_titles(info) if info.get("_type") == "playlist" else 0
     tl = None
     if info.get("extractor_key") == "Mixcloud":
         try:
@@ -311,6 +313,8 @@ def fetch_tracklist(url: str, log=print, online: bool = True) -> Tracklist:
         except Exception as e:
             log(f"Mixcloud tracklist unavailable ({e}); reading the description instead.")
     tl = tl or _from_youtube(url, info, log)
+    if unread:
+        tl.found_in += f" ({unread} couldn't be read)"
     if online and info.get("_type") != "playlist" and tl.looks_incomplete():
         from .lookup import lookup
         found = lookup(info, log)
@@ -319,6 +323,42 @@ def fetch_tracklist(url: str, log=print, online: bool = True) -> Tracklist:
                       or (len(found.tracks) == len(tl.tracks) and found.unknown < tl.unknown)):
             return found
     return tl
+
+
+def _load_titles(info: dict) -> int:
+    """SoundCloud and Mixcloud playlists list only links: read each entry's own page for its title, uploader
+    and length. Updates info["entries"]; returns how many entries couldn't be read (removed, blocked...)."""
+    info["entries"] = list(info.get("entries") or [])
+    todo = [e for e in info["entries"] if isinstance(e, dict) and e.get("url") and not e.get("title")
+            and e.get("ie_key") in ("Soundcloud", "Mixcloud")]
+    if not todo:
+        return 0
+    error = None
+    # no SoundCloud formats: looking them up costs several requests a track, and it allows ~600 per 10 minutes
+    with _ydl({"logger": _QuietLog(), "socket_timeout": 30,
+               "extractor_args": {"soundcloud": {"formats": ["none"]}}}) as ydl:
+        for wait in (0, 3):                       # a second go rides out a short network outage
+            if not todo:
+                break
+            time.sleep(wait)
+            failed = []
+            for e in todo:
+                try:
+                    got = ydl.extract_info(e["url"], download=False, ie_key=e["ie_key"], process=False) or {}
+                except yt_dlp.utils.DownloadError as err:
+                    got, error = {}, err
+                if not got.get("title"):
+                    failed.append(e)
+                    continue
+                e.update({k: got[k] for k in ("title", "uploader", "webpage_url") if got.get(k)})
+                secs = int(got.get("duration") or 0)
+                # 30 s is what SoundCloud reports for a subscriber-only track, not the song's length
+                if secs and not (e["ie_key"] == "Soundcloud" and secs in (29, 30)):
+                    e["duration"] = secs
+            todo = failed
+    if error and not any(isinstance(e, dict) and e.get("title") for e in info["entries"]):
+        raise error
+    return len(todo)
 
 
 _MIXCLOUD_Q = """query($l: CloudcastLookup!) { cloudcastLookup(lookup: $l) { sections { __typename

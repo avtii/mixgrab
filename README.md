@@ -136,7 +136,7 @@ To make a `cookies.txt` by hand instead:
 Recent Chrome versions on Windows encrypt their cookies, so `--cookies-from-browser` works best with Firefox. On Windows with Chrome, use the file instead.
 
 ## How the tracklist is found
-1. **Playlist URL**: each video title becomes a track.
+1. **Playlist URL**: each entry's title becomes a track. SoundCloud and Mixcloud playlists don't include the titles, so mixgrab opens every entry to read them; a long playlist takes a while.
 2. **The video itself**: mixgrab checks, in order:
    - the chapters;
    - the description;
