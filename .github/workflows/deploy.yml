@@ -78,18 +78,11 @@ jobs:
           echo "MIXGRAB_PASSWORD set: ${{ env.HAS_PW != '' }}"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: env.DEPLOY_HOST != '' && env.DEPLOY_USER != '' && env.HAS_KEY != '' && env.HAS_PW != ''
-      - name: Copy compose file
+      - name: Pack the compose file
+        # sent along with the script below: copying it with scp opens several SSH connections in a row,
+        # and the server started refusing the later ones
         if: env.DEPLOY_HOST != '' && env.DEPLOY_USER != '' && env.HAS_KEY != '' && env.HAS_PW != ''
-        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
-        with:
-          host: ${{ env.DEPLOY_HOST }}
-          username: ${{ env.DEPLOY_USER }}
-          port: ${{ env.DEPLOY_PORT }}
-          key: ${{ secrets.DEPLOY_KEY }}
-          passphrase: ${{ secrets.DEPLOY_PASSPHRASE }}
-          source: deploy/compose.yml
-          target: /opt/mixgrab
-          strip_components: 1
+        run: echo "COMPOSE_B64=$(base64 -w0 deploy/compose.yml)" >> "$GITHUB_ENV"
       - name: Configure, pull and restart on the server
         if: env.DEPLOY_HOST != '' && env.DEPLOY_USER != '' && env.HAS_KEY != '' && env.HAS_PW != ''
         uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
@@ -109,7 +102,7 @@ jobs:
           port: ${{ env.DEPLOY_PORT }}
           key: ${{ secrets.DEPLOY_KEY }}
           passphrase: ${{ secrets.DEPLOY_PASSPHRASE }}
-          envs: GHCR_USER,GHCR_TOKEN,MIXGRAB_PASSWORD,MIXGRAB_USER,AUDD_TOKEN,ACR_HOST,ACR_ACCESS_KEY,ACR_ACCESS_SECRET,DOMAIN
+          envs: COMPOSE_B64,GHCR_USER,GHCR_TOKEN,MIXGRAB_PASSWORD,MIXGRAB_USER,AUDD_TOKEN,ACR_HOST,ACR_ACCESS_KEY,ACR_ACCESS_SECRET,DOMAIN
           command_timeout: 20m
           script: |
             set -eu
@@ -124,7 +117,11 @@ jobs:
                 *"'"*|*"$NL"*) echo "A secret or variable contains ' or a line break, which .env can't carry. Change it and deploy again."; exit 1 ;;
               esac
             done
+            mkdir -p /opt/mixgrab
             cd /opt/mixgrab
+            printf '%s' "$COMPOSE_B64" | base64 -d > compose.yml.new
+            test -s compose.yml.new
+            mv compose.yml.new compose.yml
             mkdir -p data browser/.config/chromium && chown 1000:1000 data && chown -R 1000:1000 browser
             umask 077
             {
